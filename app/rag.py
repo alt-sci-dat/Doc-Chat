@@ -6,7 +6,7 @@ from collections import OrderedDict
 
 from groq import Groq
 from chromadb import Collection
-from sentence_transformers.SentenceTransformer import SentenceTransformer
+from typing import Any
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.config import settings
@@ -102,7 +102,7 @@ def parse_citations(answer: str, chunks: list[dict]) -> tuple[str, list[Citation
 
 
 class RAGEngine:
-    def __init__(self, collection: Collection, embedder: SentenceTransformer):
+    def __init__(self, collection: Collection, embedder: Any):
         self.collection = collection
         self.embedder = embedder
         self.client = Groq(api_key=settings.groq_api_key)
