@@ -5,7 +5,6 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, HTTPException, status, Query
 from fastapi.middleware.cors import CORSMiddleware
 from chromadb import PersistentClient
-from sentence_transformers import SentenceTransformer
 
 from app.config import settings
 from app.models import (
@@ -24,6 +23,10 @@ embedder = None
 rag_engine = None
 
 
+def _load_embedder():
+    from sentence_transformers import SentenceTransformer
+    return SentenceTransformer(settings.embed_model)
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global collection, embedder, rag_engine
@@ -32,7 +35,7 @@ async def lifespan(app: FastAPI):
         name="docchat",
         metadata={"hnsw:space": "cosine"},
     )
-    embedder = SentenceTransformer(settings.embed_model)
+    embedder = _load_embedder()
     rag_engine = RAGEngine(collection, embedder)
     yield
     chroma_client._system.stop()
