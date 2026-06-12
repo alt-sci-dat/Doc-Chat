@@ -137,28 +137,28 @@ def main():
         with st.chat_message("assistant"):
             with st.spinner("Searching documents..."):
                 result = send_message(prompt)
-    if result:
-        answer = result.answer
-        citations = result.citations
-                if "can't find this" in answer.lower():
-                    st.markdown(f'<div class="refusal">{answer}</div>', unsafe_allow_html=True)
-                elif "unavailable" in answer.lower() or "rate limit" in answer.lower():
-                    st.warning(answer)
-                else:
-                    st.markdown(answer)
-                msg_entry = {"role": "assistant", "content": answer}
-                st.session_state.messages.append(msg_entry)
-                msg_id = id(msg_entry)
-                st.session_state.citations_store[msg_id] = citations
-                if citations:
-                    with st.expander("📚 Sources", expanded=True):
-                        for c in citations:
-                            st.markdown(
-                                f'<div class="citation-block">'
-                                f'<strong>{c.filename}</strong> — Page {c.page}<br>'
-                                f'<code>{c.chunk_id}</code><br>'
-                                f'<em>"{c.snippet[:200]}..."</em></div>',
-                                unsafe_allow_html=True,
-                            )
+        if result:
+            answer = result.answer
+            citations = result.citations
+            if "can't find this" in answer.lower():
+                st.markdown(f'<div class="refusal">{answer}</div>', unsafe_allow_html=True)
+            elif "unavailable" in answer.lower() or "rate limit" in answer.lower():
+                st.warning(answer)
             else:
-                st.error("Failed to get response from backend")
+                st.markdown(answer)
+            msg_entry = {"role": "assistant", "content": answer}
+            st.session_state.messages.append(msg_entry)
+            msg_id = id(msg_entry)
+            st.session_state.citations_store[msg_id] = citations
+            if citations:
+                with st.expander("📚 Sources", expanded=True):
+                    for c in citations:
+                        st.markdown(
+                            f'<div class="citation-block">'
+                            f'<strong>{c.filename}</strong> — Page {c.page}<br>'
+                            f'<code>{c.chunk_id}</code><br>'
+                            f'<em>"{c.snippet[:200]}..."</em></div>',
+                            unsafe_allow_html=True,
+                        )
+        else:
+            st.error("Failed to get response from backend")
