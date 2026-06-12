@@ -11,10 +11,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-EXPOSE 7860
-
-ENV TRANSFORMERS_CACHE=/data/.cache
-
 RUN python -c "from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2; ONNXMiniLM_L6_V2()"
+
+EXPOSE 7860
 
 CMD streamlit run app.py --server.port 7860 --server.address 0.0.0.0
