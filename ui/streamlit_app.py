@@ -2,10 +2,17 @@ import os
 import time
 import uuid
 
-import requests
 import streamlit as st
 
-API_URL = os.getenv("API_URL", "http://localhost:8000")
+USE_EXTERNAL_API = os.getenv("API_URL")
+if USE_EXTERNAL_API:
+    import requests as http
+    API_URL = USE_EXTERNAL_API
+else:
+    from app.main import app
+    from fastapi.testclient import TestClient
+    http = TestClient(app)
+    API_URL = ""
 
 st.set_page_config(
     page_title="DocChat",
@@ -45,47 +52,50 @@ def init_session():
         st.session_state.citations_store = {}
 
 
-def fetch_health():
+def _api_get(path, params=None):
     try:
-        resp = requests.get(
-            f"{API_URL}/health",
-            params={"session_id": st.session_state.session_id},
-            timeout=5,
-        )
-        if resp.ok:
-            data = resp.json()
-            st.session_state.indexed_docs = data.get("docs_ingested", [])
-            return data
-    except requests.ConnectionError:
-        pass
-    return None
+        if USE_EXTERNAL_API:
+            r = requests.get(f"{API_URL}{path}", params=params, timeout=5)
+        else:
+            r = http.get(path, params=params)
+        return r.json() if r.ok else None
+    except Exception:
+        return None
 
+def _api_post(path, **kw):
+    try:
+        kw.pop("timeout", None)
+        if USE_EXTERNAL_API:
+            r = requests.post(f"{API_URL}{path}", **kw)
+        else:
+            r = http.post(path, **kw)
+        return r
+    except Exception:
+        return None
+
+def fetch_health():
+    data = _api_get("/health", params={"session_id": st.session_state.session_id})
+    if data:
+        st.session_state.indexed_docs = data.get("docs_ingested", [])
+    return data
 
 def upload_pdfs(files):
     files_for_req = [("files", (f.name, f.read(), "application/pdf")) for f in files]
-    resp = requests.post(
-        f"{API_URL}/upload",
-        files=files_for_req,
-        params={"session_id": st.session_state.session_id},
-        timeout=120,
-    )
-    if resp.ok:
-        data = resp.json()
-        st.success(f"✅ Indexed {data['filename']}: {data['pages']} pages, {data['chunks']} chunks in {data['time_taken']}s")
+    r = _api_post("/upload", files=files_for_req, params={"session_id": st.session_state.session_id}, timeout=120)
+    if r and r.ok:
+        d = r.json()
+        st.success(f"✅ Indexed {d['filename']}: {d['pages']} pages, {d['chunks']} chunks in {d['time_taken']}s")
         fetch_health()
     else:
-        detail = resp.json().get("detail", "Upload failed")
+        detail = "Upload failed"
+        if r:
+            detail = r.json().get("detail", detail)
         st.error(f"❌ {detail}")
 
-
 def send_message(question):
-    resp = requests.post(
-        f"{API_URL}/chat",
-        json={"question": question, "session_id": st.session_state.session_id},
-        timeout=60,
-    )
-    if resp.ok:
-        return resp.json()
+    r = _api_post("/chat", json={"question": question, "session_id": st.session_state.session_id}, timeout=60)
+    if r and r.ok:
+        return r.json()
     return None
 
 
