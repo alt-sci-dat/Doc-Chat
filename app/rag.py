@@ -6,7 +6,7 @@ from collections import OrderedDict
 
 from groq import Groq
 from chromadb import Collection
-from sentence_transformers.SentenceTransformer import SentenceTransformer
+from chromadb.utils.embedding_functions import EmbeddingFunction
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.config import settings
@@ -102,7 +102,7 @@ def parse_citations(answer: str, chunks: list[dict]) -> tuple[str, list[Citation
 
 
 class RAGEngine:
-    def __init__(self, collection: Collection, embedder: SentenceTransformer):
+    def __init__(self, collection: Collection, embedder: EmbeddingFunction):
         self.collection = collection
         self.embedder = embedder
         self.client = Groq(api_key=settings.groq_api_key)
@@ -111,7 +111,7 @@ class RAGEngine:
         self.rate_limiter = RateLimiter(min_interval=2.0)
 
     def retrieve(self, query: str, session_id: str = "") -> list[dict]:
-        query_emb = self.embedder.encode(query).tolist()
+        query_emb = self.embedder([query])[0]
         where_filter = {"session_id": session_id} if session_id else None
         results = self.collection.query(
             query_embeddings=[query_emb],

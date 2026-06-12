@@ -1,11 +1,6 @@
-.git
-.venv
-chroma_db/
-__pycache__/
+__pycache__
 *.pyc
-.env
-.tmp/
-*.log
-eval/results.csv
+.DS_Store
+.git
 .gitignore
-.env.example
+*.md
