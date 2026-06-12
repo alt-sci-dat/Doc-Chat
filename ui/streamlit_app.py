@@ -1,5 +1,4 @@
 import os
-import time
 import uuid
 import tempfile
 import streamlit as st
@@ -81,10 +80,9 @@ if not st.session_state.get("backend_ready"):
     health = fetch_health()
     if health and health.get("model_ready"):
         st.session_state.backend_ready = True
-    else:
-        st.info("⏳ Starting backend (model loading, ~10s)...")
-        time.sleep(2)
-        st.rerun()
+
+if not st.session_state.get("backend_ready"):
+    st.info("⏳ Starting backend (model loading, ~10s)...")
 
 
 with st.sidebar:
