@@ -22,6 +22,7 @@ from app.rag import RAGEngine
 collection = None
 embedder = None
 rag_engine = None
+chroma_client = None
 model_ready = threading.Event()
 
 
@@ -29,24 +30,27 @@ def _load_embedder():
     from sentence_transformers import SentenceTransformer
     return SentenceTransformer(settings.embed_model)
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global collection, embedder, rag_engine
+def _start_services():
+    global collection, chroma_client
     chroma_client = PersistentClient(path=settings.chroma_path)
     collection = chroma_client.get_or_create_collection(
         name="docchat",
         metadata={"hnsw:space": "cosine"},
     )
-
     def _load():
         global embedder, rag_engine
         embedder = _load_embedder()
         rag_engine = RAGEngine(collection, embedder)
         model_ready.set()
-
     threading.Thread(target=_load, daemon=True).start()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global chroma_client
+    _start_services()
     yield
-    chroma_client._system.stop()
+    if chroma_client:
+        chroma_client._system.stop()
 
 
 app = FastAPI(
