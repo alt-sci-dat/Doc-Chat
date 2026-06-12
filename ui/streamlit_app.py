@@ -1,4 +1,5 @@
 import os
+import time
 import uuid
 
 import requests
@@ -42,6 +43,8 @@ def init_session():
         st.session_state.indexed_docs = []
     if "citations_store" not in st.session_state:
         st.session_state.citations_store = {}
+    if "backend_ready" not in st.session_state:
+        st.session_state.backend_ready = False
 
 
 def fetch_health():
@@ -89,7 +92,12 @@ def send_message(question):
 
 
 init_session()
-fetch_health()
+health_data = fetch_health()
+if health_data:
+    st.session_state.backend_ready = True
+elif not st.session_state.backend_ready:
+    time.sleep(1)
+    st.rerun()
 
 
 with st.sidebar:
@@ -131,11 +139,12 @@ with st.sidebar:
             st.error("Backend not reachable")
 
     st.divider()
-    health_data = fetch_health()
-    if health_data:
-        st.metric("Chunks Indexed", health_data.get("chunks_indexed", 0))
+    if st.session_state.backend_ready:
+        hd = fetch_health()
+        if hd:
+            st.metric("Chunks Indexed", hd.get("chunks_indexed", 0))
     else:
-        st.warning("⚠️ Backend offline")
+        st.info("⏳ Starting backend (model loading)...")
 
 
 st.title("💬 Chat with Your Documents")
