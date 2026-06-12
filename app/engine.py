@@ -1,6 +1,7 @@
 import threading
 from chromadb import PersistentClient
 from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+from app.config import settings
 from app.rag import RAGEngine
 
 collection = None
