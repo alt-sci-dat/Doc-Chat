@@ -1,4 +1,5 @@
 import os
+import time
 import uuid
 
 import requests
@@ -89,7 +90,11 @@ def send_message(question):
 
 
 init_session()
-fetch_health()
+ready = fetch_health()
+if not ready:
+    st.info("⏳ Starting backend (model loading)...")
+    time.sleep(2)
+    st.rerun()
 
 
 with st.sidebar:
@@ -131,11 +136,8 @@ with st.sidebar:
             st.error("Backend not reachable")
 
     st.divider()
-    health_data = fetch_health()
-    if health_data:
-        st.metric("Chunks Indexed", health_data.get("chunks_indexed", 0))
-    else:
-        st.info("⏳ Starting backend (model loading)...")
+    if ready:
+        st.metric("Chunks Indexed", ready.get("chunks_indexed", 0))
 
 
 st.title("💬 Chat with Your Documents")
