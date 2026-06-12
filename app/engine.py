@@ -1,6 +1,5 @@
 import threading
 from chromadb import PersistentClient
-from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 from app.config import settings
 from app.rag import RAGEngine
 
@@ -11,6 +10,10 @@ chroma_client = None
 model_ready = threading.Event()
 
 _inited = False
+
+def _load_embedder():
+    from sentence_transformers import SentenceTransformer
+    return SentenceTransformer(settings.embed_model)
 
 def init():
     global collection, chroma_client, _inited
@@ -25,14 +28,13 @@ def init():
     def _load():
         global embedder, rag_engine
         try:
-            embedder = ONNXMiniLM_L6_V2()
+            embedder = _load_embedder()
             rag_engine = RAGEngine(collection, embedder)
             model_ready.set()
         except Exception:
             import traceback, sys
-            print("MODEL LOAD ERROR:", traceback.format_exc(), flush=True)
+            print("LOAD ERROR:", traceback.format_exc(), flush=True)
     threading.Thread(target=_load, daemon=True).start()
-
 
 def cleanup():
     if chroma_client:
