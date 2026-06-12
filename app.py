@@ -6,4 +6,5 @@ from app.engine import init
 
 init()
 
-import ui.streamlit_app
+from ui.streamlit_app import main
+main()

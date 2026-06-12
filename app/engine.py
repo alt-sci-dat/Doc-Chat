@@ -18,7 +18,7 @@ class SimpleEmbedder:
     def __init__(self, dim=384):
         self.dim = dim
 
-    def encode(self, texts):
+    def encode(self, texts, **kwargs):
         if isinstance(texts, str):
             texts = [texts]
         embeddings = []
