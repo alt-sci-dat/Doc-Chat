@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, status, Query
@@ -21,6 +22,7 @@ from app.rag import RAGEngine
 collection = None
 embedder = None
 rag_engine = None
+model_ready = threading.Event()
 
 
 def _load_embedder():
@@ -35,8 +37,14 @@ async def lifespan(app: FastAPI):
         name="docchat",
         metadata={"hnsw:space": "cosine"},
     )
-    embedder = _load_embedder()
-    rag_engine = RAGEngine(collection, embedder)
+
+    def _load():
+        global embedder, rag_engine
+        embedder = _load_embedder()
+        rag_engine = RAGEngine(collection, embedder)
+        model_ready.set()
+
+    threading.Thread(target=_load, daemon=True).start()
     yield
     chroma_client._system.stop()
 
@@ -60,7 +68,7 @@ app.add_middleware(
 async def health(session_id: str = ""):
     docs = rag_engine.get_indexed_docs(session_id) if rag_engine else []
     count = rag_engine.get_chunk_count(session_id) if rag_engine else 0
-    return HealthResponse(status="ok", chunks_indexed=count, docs_ingested=docs)
+    return HealthResponse(status="ok", model_ready=model_ready.is_set(), chunks_indexed=count, docs_ingested=docs)
 
 
 @app.post("/upload", response_model=UploadResponse, responses={422: {"model": ErrorResponse}})

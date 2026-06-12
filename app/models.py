@@ -28,6 +28,7 @@ class ChatResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: str = "ok"
+    model_ready: bool = False
     chunks_indexed: int
     docs_ingested: list[str]
 
