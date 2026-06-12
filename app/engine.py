@@ -15,8 +15,13 @@ def _load_embedder():
     return SentenceTransformer(settings.embed_model)
 
 
+_inited = False
+
 def init():
-    global collection, chroma_client
+    global collection, chroma_client, _inited
+    if _inited:
+        return
+    _inited = True
     chroma_client = PersistentClient(path=settings.chroma_path)
     collection = chroma_client.get_or_create_collection(
         name="docchat",

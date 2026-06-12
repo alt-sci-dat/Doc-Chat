@@ -4,7 +4,7 @@ import uuid
 import tempfile
 import streamlit as st
 
-from app.engine import model_ready, collection, embedder, rag_engine
+import app.engine as engine
 from app.ingest import ingest_pdf
 
 API_URL = os.getenv("API_URL")
@@ -37,12 +37,12 @@ def init_session():
 
 
 def fetch_health():
-    if not rag_engine:
+    if not engine.rag_engine:
         return None
-    docs = rag_engine.get_indexed_docs(st.session_state.session_id)
-    count = rag_engine.get_chunk_count(st.session_state.session_id)
+    docs = engine.rag_engine.get_indexed_docs(st.session_state.session_id)
+    count = engine.rag_engine.get_chunk_count(st.session_state.session_id)
     st.session_state.indexed_docs = docs
-    return {"model_ready": model_ready.is_set(), "chunks_indexed": count, "docs_ingested": docs}
+    return {"model_ready": engine.model_ready.is_set(), "chunks_indexed": count, "docs_ingested": docs}
 
 
 def upload_pdfs(files):
@@ -52,7 +52,7 @@ def upload_pdfs(files):
             tmp.write(f.read())
             tmp_path = tmp.name
         try:
-            result = ingest_pdf(tmp_path, f.name, collection, embedder, st.session_state.session_id)
+            result = ingest_pdf(tmp_path, f.name, engine.collection, engine.embedder, st.session_state.session_id)
             results.append(result)
         except ValueError as e:
             st.error(f"❌ {f.name}: {e}")
@@ -70,9 +70,9 @@ def upload_pdfs(files):
 
 
 def send_message(question):
-    if not rag_engine:
+    if not engine.rag_engine:
         return None
-    return rag_engine.answer(question, st.session_state.session_id)
+    return engine.rag_engine.answer(question, st.session_state.session_id)
 
 
 init_session()
@@ -105,7 +105,7 @@ with st.sidebar:
     else:
         st.caption("No documents indexed yet.")
     if st.button("🗑️ Clear My Documents", type="secondary", use_container_width=True):
-        rag_engine.reset_collection(st.session_state.session_id)
+        engine.rag_engine.reset_collection(st.session_state.session_id)
         st.session_state.indexed_docs = []
         st.session_state.messages = []
         st.session_state.citations_store = {}
