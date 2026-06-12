@@ -2,11 +2,9 @@ import os
 
 os.environ["STREAMLIT_SERVER_PORT"] = os.getenv("STREAMLIT_SERVER_PORT", "7860")
 
-from app.main import app, _start_services
-from fastapi.testclient import TestClient
+from app.engine import init, model_ready, collection, embedder, rag_engine
+from app.ingest import ingest_pdf
 
-_start_services()
-
-client = TestClient(app)
+init()
 
 import ui.streamlit_app

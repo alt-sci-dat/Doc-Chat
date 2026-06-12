@@ -1,13 +1,10 @@
 import os
 import tempfile
-import threading
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, status, Query
+from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from chromadb import PersistentClient
 
-from app.config import settings
 from app.models import (
     ChatRequest,
     ChatResponse,
@@ -16,41 +13,14 @@ from app.models import (
     ErrorResponse,
 )
 from app.ingest import ingest_pdf
-from app.rag import RAGEngine
+from app.engine import init, cleanup, collection, embedder, rag_engine, model_ready
 
-
-collection = None
-embedder = None
-rag_engine = None
-chroma_client = None
-model_ready = threading.Event()
-
-
-def _load_embedder():
-    from sentence_transformers import SentenceTransformer
-    return SentenceTransformer(settings.embed_model)
-
-def _start_services():
-    global collection, chroma_client
-    chroma_client = PersistentClient(path=settings.chroma_path)
-    collection = chroma_client.get_or_create_collection(
-        name="docchat",
-        metadata={"hnsw:space": "cosine"},
-    )
-    def _load():
-        global embedder, rag_engine
-        embedder = _load_embedder()
-        rag_engine = RAGEngine(collection, embedder)
-        model_ready.set()
-    threading.Thread(target=_load, daemon=True).start()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global chroma_client
-    _start_services()
+    init()
     yield
-    if chroma_client:
-        chroma_client._system.stop()
+    cleanup()
 
 
 app = FastAPI(
