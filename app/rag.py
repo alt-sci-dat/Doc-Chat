@@ -33,7 +33,7 @@ LLM_UNAVAILABLE_MESSAGE = (
 
 
 class LRUCache:
-    """Thread-safe LRU cache keyed by (session_id, question)."""
+    """Thread-safe LRU cache keyed by (owner_id, question)."""
 
     def __init__(self, capacity: int = 100):
         self.cache: OrderedDict[tuple[str, str], Any] = OrderedDict()
@@ -54,9 +54,9 @@ class LRUCache:
             if len(self.cache) > self.capacity:
                 self.cache.popitem(last=False)
 
-    def invalidate_session(self, session_id: str) -> None:
+    def invalidate_owner(self, owner_id: str) -> None:
         with self._lock:
-            for key in [k for k in self.cache if k[0] == session_id]:
+            for key in [k for k in self.cache if k[0] == owner_id]:
                 del self.cache[key]
 
 
@@ -133,20 +133,20 @@ class RAGEngine:
         self.client = Groq(
             api_key=settings.groq_api_key, timeout=settings.llm_timeout_s, max_retries=0
         )
-        self.sessions: dict[str, list[dict]] = {}
-        self._sessions_lock = threading.Lock()
+        self.histories: dict[str, list[dict]] = {}
+        self._histories_lock = threading.Lock()
         self.cache = LRUCache(capacity=50)
         self.rate_limiter = RateLimiter(min_interval=2.0)
 
-    def retrieve(self, query: str, session_id: str) -> list[dict]:
-        """Return the top-k chunks for ``query``, only ever from ``session_id``'s documents."""
-        if not session_id:
-            raise ValueError("session_id is required")
+    def retrieve(self, query: str, owner_id: str) -> list[dict]:
+        """Return the top-k chunks for ``query``, only ever from ``owner_id``'s documents."""
+        if not owner_id:
+            raise ValueError("owner_id is required")
         query_emb = self.embedder.encode(query).tolist()
         results = self.collection.query(
             query_embeddings=[query_emb],
             n_results=settings.top_k,
-            where={"session_id": session_id},
+            where={"owner": owner_id},
         )
         chunks = []
         for i in range(len(results["ids"][0])):
@@ -173,71 +173,92 @@ class RAGEngine:
         )
         return resp.choices[0].message.content
 
-    def answer(self, question: str, session_id: str) -> ChatResponse:
-        if not session_id:
-            raise ValueError("session_id is required")
+    def answer(self, question: str, owner_id: str) -> ChatResponse:
+        if not owner_id:
+            raise ValueError("owner_id is required")
         question = question.strip()
         if not question:
             return ChatResponse(answer=EMPTY_QUESTION_MESSAGE, citations=[])
 
-        cache_key = (session_id, question)
+        cache_key = (owner_id, question)
         cached = self.cache.get(cache_key)
         if cached is not None:
             return cached
 
-        chunks = self.retrieve(question, session_id)
+        chunks = self.retrieve(question, owner_id)
         if not chunks:
             return ChatResponse(answer=NO_DOCS_MESSAGE, citations=[])
 
-        with self._sessions_lock:
-            history = list(self.sessions.get(session_id, []))
+        with self._histories_lock:
+            history = list(self.histories.get(owner_id, []))
         messages = build_prompt(question, build_context(chunks), history)
 
         try:
             answer_text = self._call_llm(messages)
         except Exception:
-            logger.exception("LLM call failed for session %s", session_id)
+            logger.exception("LLM call failed for owner %s", owner_id)
             return ChatResponse(answer=LLM_UNAVAILABLE_MESSAGE, citations=[])
 
         answer_text, citations = parse_citations(answer_text, chunks)
 
-        with self._sessions_lock:
-            turns = self.sessions.setdefault(session_id, [])
+        with self._histories_lock:
+            turns = self.histories.setdefault(owner_id, [])
             turns.append({"role": "user", "content": question})
             turns.append({"role": "assistant", "content": answer_text})
-            self.sessions[session_id] = turns[-12:]
+            self.histories[owner_id] = turns[-12:]
 
         response = ChatResponse(answer=answer_text, citations=citations)
         self.cache.put(cache_key, response)
         return response
 
-    def clear_session(self, session_id: str) -> None:
+    def clear_history(self, owner_id: str) -> None:
         """Forget the conversation history (documents stay indexed)."""
-        with self._sessions_lock:
-            self.sessions.pop(session_id, None)
-        self.cache.invalidate_session(session_id)
+        with self._histories_lock:
+            self.histories.pop(owner_id, None)
+        self.cache.invalidate_owner(owner_id)
 
-    def invalidate_cache(self, session_id: str) -> None:
-        """Drop cached answers after this session's documents change."""
-        self.cache.invalidate_session(session_id)
+    def invalidate_cache(self, owner_id: str) -> None:
+        """Drop cached answers after this owner's documents change."""
+        self.cache.invalidate_owner(owner_id)
 
-    def get_indexed_docs(self, session_id: str) -> list[str]:
-        if not session_id:
+    def get_indexed_docs(self, owner_id: str) -> list[str]:
+        if not owner_id:
             return []
-        metas = self.collection.get(where={"session_id": session_id}, include=["metadatas"])["metadatas"]
+        metas = self.collection.get(where={"owner": owner_id}, include=["metadatas"])["metadatas"]
         return sorted({m["filename"] for m in metas if m})
 
-    def get_chunk_count(self, session_id: str) -> int:
-        if not session_id:
+    def get_chunk_count(self, owner_id: str) -> int:
+        if not owner_id:
             return 0
-        return len(self.collection.get(where={"session_id": session_id}, include=[])["ids"])
+        return len(self.collection.get(where={"owner": owner_id}, include=[])["ids"])
 
-    def delete_session_documents(self, session_id: str) -> int:
-        """Delete every chunk owned by ``session_id`` and its history. Returns the chunk count removed."""
-        if not session_id:
-            raise ValueError("session_id is required")
-        ids = self.collection.get(where={"session_id": session_id}, include=[])["ids"]
+    def delete_owner_documents(self, owner_id: str) -> int:
+        """Delete every chunk owned by ``owner_id`` and its history. Returns the chunk count removed."""
+        if not owner_id:
+            raise ValueError("owner_id is required")
+        ids = self.collection.get(where={"owner": owner_id}, include=[])["ids"]
         if ids:
             self.collection.delete(ids=ids)
-        self.clear_session(session_id)
+        self.clear_history(owner_id)
         return len(ids)
+
+    def list_owners(self) -> list[dict]:
+        """Per-owner document names and chunk counts across the whole store (admin view).
+
+        Reads only metadata, but scans every chunk: fine for an admin call, not a hot path.
+        """
+        metas = self.collection.get(include=["metadatas"])["metadatas"]
+        owners: dict[str, dict] = {}
+        for m in metas:
+            if not m or not m.get("owner"):
+                continue
+            entry = owners.setdefault(
+                m["owner"], {"owner_id": m["owner"], "label": "", "documents": set(), "chunks": 0}
+            )
+            entry["label"] = entry["label"] or m.get("owner_label", "")
+            entry["documents"].add(m["filename"])
+            entry["chunks"] += 1
+        return [
+            {**e, "documents": sorted(e["documents"])}
+            for e in sorted(owners.values(), key=lambda e: e["owner_id"])
+        ]

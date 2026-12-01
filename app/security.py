@@ -1,14 +1,14 @@
-"""Request-level protections for the HTTP API: API-key auth, rate limiting, body limits.
+"""Request-level protections for the HTTP API: rate limiting, body limits, early auth.
 
-Everything here is in-process and dependency-free. The rate limiter keeps its state in
+Token validation and roles live in ``app.auth``.
+
+Everything here is in-process. The rate limiter keeps its state in
 memory, so limits apply per worker process; when running several replicas or workers,
 put a shared limiter (API gateway, or a Redis-backed limiter) in front as well.
 """
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import math
 import threading
@@ -16,38 +16,10 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
-API_KEY_HEADER = "X-API-Key"
-
-
-class APIKeyAuth:
-    """Validates a presented key against a fixed set using constant-time comparison."""
-
-    def __init__(self, keys: Iterable[str]):
-        # Store digests so comparisons are constant-time and length-independent.
-        self._digests = [hashlib.sha256(k.encode()).digest() for k in keys if k]
-
-    @property
-    def enabled(self) -> bool:
-        return bool(self._digests)
-
-    def check(self, presented: str | None) -> bool:
-        if not presented:
-            return False
-        digest = hashlib.sha256(presented.encode()).digest()
-        ok = False
-        for expected in self._digests:
-            # No early exit: every configured key is compared.
-            ok |= hmac.compare_digest(digest, expected)
-        return ok
-
-
-def caller_id(api_key: str | None, client_host: str | None) -> str:
-    """Stable rate-limit identity: a hash of the API key, else the client address."""
-    if api_key:
-        return "key:" + hashlib.sha256(api_key.encode()).hexdigest()[:16]
-    return "ip:" + (client_host or "unknown")
+from app.auth import AuthError
 
 
 @dataclass
@@ -199,42 +171,51 @@ async def _send_json(send, status: int, detail: str) -> None:
     await send({"type": "http.response.body", "body": body})
 
 
-class EarlyAPIKeyMiddleware:
-    """Rejects requests to ``paths`` without a valid API key before the body is read.
+class EarlyAuthMiddleware:
+    """Rejects requests to ``paths`` without a valid bearer token before the body is read.
 
     FastAPI parses request bodies before running dependencies, so without this an
     unauthenticated client could make the server receive and spool a full-size
     multipart upload before getting its 401. The endpoint dependency still does
-    the authoritative check (and rate limiting).
+    the authoritative check (roles and rate limiting).
     """
 
-    def __init__(self, app, auth: APIKeyAuth, paths: Iterable[str]):
+    def __init__(self, app, get_authenticator: Callable, paths: Iterable[str]):
         self.app = app
-        self.auth = auth
+        # A callable, so tests (and config reloads) can swap the authenticator.
+        self.get_authenticator = get_authenticator
         self.paths = frozenset(paths)
 
     async def __call__(self, scope, receive, send):
+        authenticator = self.get_authenticator()
         if (
             scope["type"] == "http"
-            and self.auth.enabled
-            and scope.get("method") != "OPTIONS"  # CORS preflights carry no key
+            and authenticator is not None
+            and scope.get("method") != "OPTIONS"  # CORS preflights carry no token
             and scope.get("path") in self.paths
         ):
-            header = API_KEY_HEADER.lower().encode()
-            presented = next((v for k, v in scope.get("headers", []) if k == header), None)
-            if not self.auth.check(presented.decode("latin-1") if presented else None):
-                body = json.dumps({"detail": "Missing or invalid API key"}).encode()
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 401,
-                        "headers": [
-                            (b"content-type", b"application/json"),
-                            (b"content-length", str(len(body)).encode()),
-                            (b"www-authenticate", API_KEY_HEADER.encode()),
-                        ],
-                    }
-                )
+            token = _bearer_token(scope)
+            try:
+                # Key lookups may hit the identity provider; keep them off the loop.
+                await run_in_threadpool(authenticator.authenticate, token)
+            except AuthError as e:
+                body = json.dumps({"detail": e.detail}).encode()
+                headers = [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                ]
+                headers += [(k.lower().encode(), v.encode()) for k, v in e.headers.items()]
+                await send({"type": "http.response.start", "status": e.status, "headers": headers})
                 await send({"type": "http.response.body", "body": body})
                 return
         await self.app(scope, receive, send)
+
+
+def _bearer_token(scope) -> str | None:
+    for name, value in scope.get("headers", []):
+        if name == b"authorization":
+            scheme, _, credentials = value.decode("latin-1").partition(" ")
+            if scheme.lower() == "bearer" and credentials.strip():
+                return credentials.strip()
+            return None
+    return None

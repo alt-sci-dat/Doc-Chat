@@ -103,7 +103,7 @@ def main():
         else:
             st.caption("No documents indexed yet.")
         if st.button("🗑️ Clear My Documents", type="secondary", use_container_width=True):
-            engine.rag_engine.delete_session_documents(st.session_state.session_id)
+            engine.rag_engine.delete_owner_documents(st.session_state.session_id)
             st.session_state.indexed_docs = []
             st.session_state.messages = []
             st.session_state.citations_store = {}
