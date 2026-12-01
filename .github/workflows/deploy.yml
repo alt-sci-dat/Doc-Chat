@@ -263,6 +263,8 @@ jobs:
       - name: Readiness follows Chroma (pods leave and rejoin rotation)
         run: |
           ns=docchat
+          restarts_before=$(kubectl -n $ns get pods -l app.kubernetes.io/name=api \
+            -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{" "}{end}')
           kubectl -n $ns scale statefulset/chroma --replicas=0
           kubectl -n $ns wait --for=delete pod/chroma-0 --timeout=120s
           # Readiness fails after 2 x 10s probes; liveness must not restart the pods.
@@ -276,7 +278,7 @@ jobs:
           kubectl -n $ns wait --for=condition=available deploy/api --timeout=180s
           restarts=$(kubectl -n $ns get pods -l app.kubernetes.io/name=api \
             -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{" "}{end}')
-          echo "api restarts: $restarts"; test "$(echo $restarts | tr -d ' 0')" = ""
+          echo "api restarts before: $restarts_before after: $restarts"; test "$restarts" = "$restarts_before"
       - name: Backup CronJob runs and writes a verified backup
         run: |
           ns=docchat
@@ -286,6 +288,6 @@ jobs:
       - name: Diagnostics
         if: failure()
         run: |
-          kubectl -n docchat get all,pvc,events --sort-by=.lastTimestamp || true
+          kubectl -n docchat get all,pvc,events || true
           kubectl -n docchat describe pods || true
           kubectl -n docchat logs -l app.kubernetes.io/name=api --tail=100 || true

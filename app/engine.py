@@ -11,6 +11,7 @@ import hashlib
 import logging
 import re
 import threading
+import time
 
 import chromadb
 import numpy as np
@@ -26,6 +27,8 @@ embedder = None
 rag_engine: RAGEngine | None = None
 chroma_client = None
 model_ready = threading.Event()
+# How long startup waits for a shared Chroma server before giving up.
+CHROMA_STARTUP_WAIT_S = 120.0
 
 _init_lock = threading.Lock()
 
@@ -129,11 +132,23 @@ def init() -> None:
         if model_ready.is_set():
             return
         embedder = build_embedder(settings.embed_model)
-        chroma_client = make_chroma_client()
-        collection = chroma_client.get_or_create_collection(
-            name=collection_name_for(settings.embed_model),
-            metadata={"hnsw:space": "cosine", "embed_model": settings.embed_model},
-        )
+        # A shared Chroma server may still be starting (all pods start together on a
+        # fresh deploy): wait for it rather than crash-looping.
+        deadline = time.monotonic() + CHROMA_STARTUP_WAIT_S
+        while True:
+            try:
+                chroma_client = make_chroma_client()
+                collection = chroma_client.get_or_create_collection(
+                    name=collection_name_for(settings.embed_model),
+                    metadata={"hnsw:space": "cosine", "embed_model": settings.embed_model},
+                )
+                break
+            except Exception as exc:  # noqa: BLE001
+                if not settings.chroma_host or time.monotonic() > deadline:
+                    raise
+                logger.warning("Chroma at %s not reachable yet (%s); retrying",
+                               settings.chroma_host, exc)
+                time.sleep(3)
         rag_engine = RAGEngine(collection, embedder)
         model_ready.set()
         logger.info("DocChat engine ready (embed_model=%s)", settings.embed_model)
