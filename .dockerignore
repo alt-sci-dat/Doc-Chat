@@ -1,0 +1,10 @@
+.git
+.github
+.venv
+__pycache__/
+*.pyc
+.env
+chroma_db/
+tests/
+eval/results.csv
+*.log

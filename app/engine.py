@@ -1,57 +1,111 @@
-import threading
-import numpy as np
+"""Process-wide singletons: vector store, embedder and RAG engine.
+
+Import the module (``import app.engine as engine``) and read attributes at call
+time. ``from app.engine import rag_engine`` copies the value at import time,
+which is ``None`` until :func:`init` has run.
+"""
+
+from __future__ import annotations
+
 import hashlib
+import logging
+import re
+import threading
+
+import numpy as np
 from chromadb import PersistentClient
+
 from app.config import settings
 from app.rag import RAGEngine
 
+logger = logging.getLogger(__name__)
+
 collection = None
 embedder = None
-rag_engine = None
+rag_engine: RAGEngine | None = None
 chroma_client = None
 model_ready = threading.Event()
 
-_inited = False
+_init_lock = threading.Lock()
 
 
-class SimpleEmbedder:
-    def __init__(self, dim=384):
+class HashEmbedder:
+    """Deterministic character-trigram hashing embedder.
+
+    It needs no model download, which makes it useful for tests and offline
+    development. It is not a semantic model: use it only with EMBED_MODEL=hash.
+    """
+
+    name = "hash"
+
+    def __init__(self, dim: int = 384):
         self.dim = dim
 
     def encode(self, texts, **kwargs):
-        if isinstance(texts, str):
+        single = isinstance(texts, str)
+        if single:
             texts = [texts]
-        embeddings = []
-        for text in texts:
-            vec = np.zeros(self.dim)
-            for i in range(len(text) - 2):
-                ngram = text[i:i+3]
-                h = hashlib.md5(ngram.encode()).digest()
-                for j in range(min(4, self.dim)):
-                    idx = (h[j] * 4 + j) % self.dim
-                    vec[idx] += 1.0
-            norm = np.linalg.norm(vec)
+        out = np.zeros((len(texts), self.dim), dtype=np.float32)
+        for row, text in enumerate(texts):
+            for i in range(max(len(text) - 2, 0)):
+                h = hashlib.md5(text[i : i + 3].encode()).digest()
+                for j in range(4):
+                    out[row, (h[j] * 4 + j) % self.dim] += 1.0
+            norm = np.linalg.norm(out[row])
             if norm > 0:
-                vec = vec / norm
-            embeddings.append(vec.tolist())
-        return np.array(embeddings) if len(embeddings) > 1 else np.array(embeddings[0])
+                out[row] /= norm
+        return out[0] if single else out
 
 
-def init():
-    global collection, chroma_client, embedder, rag_engine, _inited
-    if _inited:
-        return
-    _inited = True
-    chroma_client = PersistentClient(path=settings.chroma_path)
-    collection = chroma_client.get_or_create_collection(
-        name="docchat",
-        metadata={"hnsw:space": "cosine"},
-    )
-    embedder = SimpleEmbedder()
-    rag_engine = RAGEngine(collection, embedder)
-    model_ready.set()
+class SentenceTransformerEmbedder:
+    """Thin wrapper around sentence-transformers with normalised output."""
+
+    def __init__(self, model_name: str):
+        from sentence_transformers import SentenceTransformer
+
+        self.name = model_name
+        self._model = SentenceTransformer(model_name, device="cpu")
+
+    def encode(self, texts, **kwargs):
+        kwargs.setdefault("show_progress_bar", False)
+        kwargs.setdefault("normalize_embeddings", True)
+        return self._model.encode(texts, **kwargs)
 
 
-def cleanup():
-    if chroma_client:
-        chroma_client._system.stop()
+def build_embedder(model_name: str):
+    if model_name == "hash":
+        logger.warning("Using the hash embedder: retrieval quality is not semantic.")
+        return HashEmbedder()
+    return SentenceTransformerEmbedder(model_name)
+
+
+def collection_name_for(model_name: str) -> str:
+    """One collection per embedding model, so vectors from different models never mix."""
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", model_name.split("/")[-1]).strip("-").lower()
+    return f"docchat-{slug}"[:63]
+
+
+def init() -> None:
+    global collection, chroma_client, embedder, rag_engine
+    with _init_lock:
+        if model_ready.is_set():
+            return
+        embedder = build_embedder(settings.embed_model)
+        chroma_client = PersistentClient(path=settings.chroma_path)
+        collection = chroma_client.get_or_create_collection(
+            name=collection_name_for(settings.embed_model),
+            metadata={"hnsw:space": "cosine", "embed_model": settings.embed_model},
+        )
+        rag_engine = RAGEngine(collection, embedder)
+        model_ready.set()
+        logger.info("DocChat engine ready (embed_model=%s)", settings.embed_model)
+
+
+def cleanup() -> None:
+    global collection, chroma_client, embedder, rag_engine
+    with _init_lock:
+        model_ready.clear()
+        rag_engine = None
+        collection = None
+        embedder = None
+        chroma_client = None
