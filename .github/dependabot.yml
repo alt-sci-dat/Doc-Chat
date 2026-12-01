@@ -7,6 +7,10 @@ updates:
       day: "monday"
     open-pull-requests-limit: 10
     labels: ["dependencies"]
+    ignore:
+      # numpy 2.5+ needs Python 3.12+; the image and CI run 3.11. Lift with the base image.
+      - dependency-name: "numpy"
+        versions: [">=2.5"]
     groups:
       # Patch and minor bumps land together; majors get their own PR.
       python-minor-and-patch:
@@ -28,3 +32,8 @@ updates:
       interval: "weekly"
       day: "monday"
     labels: ["dependencies", "docker"]
+    ignore:
+      # Python 3.15 has no onnxruntime wheels yet (chromadb needs it), so the image
+      # can't build. Move the base image, CI and this line together, deliberately.
+      - dependency-name: "python"
+        versions: [">=3.12"]

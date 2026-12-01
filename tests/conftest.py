@@ -17,7 +17,7 @@ os.environ["AUTH_MODE"] = "dev"
 os.environ["DEV_JWT_SECRET"] = "test-only-dev-secret-0123456789abcdef"
 os.environ["RATE_LIMIT_PER_MINUTE"] = "0"  # rate limiting has its own tests
 
-import fitz  # noqa: E402
+import pymupdf  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -27,10 +27,10 @@ from tests.auth_helpers import token_headers  # noqa: E402
 
 
 def make_pdf(pages: list[str]) -> bytes:
-    doc = fitz.open()
+    doc = pymupdf.open()
     for text in pages:
         page = doc.new_page()
-        page.insert_textbox(fitz.Rect(50, 50, 550, 800), text, fontsize=11)
+        page.insert_textbox(pymupdf.Rect(50, 50, 550, 800), text, fontsize=11)
     data = doc.tobytes()
     doc.close()
     return data
