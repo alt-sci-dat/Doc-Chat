@@ -8,7 +8,7 @@ provisions paid cloud resources.
 
 ```
             ┌──────────────┐
- clients ──▶│ nginx/ingress│   TLS, body limit, least-connections balancing
+ clients ──▶│ nginx/ingress│   TLS, body limit, round-robin with retry
             └──────┬───────┘
           ┌────────┼────────┐
           ▼        ▼        ▼
@@ -61,7 +61,8 @@ curl -fsS -X POST localhost:8080/chat -H "X-API-Key: <key>" -H "Content-Type: ap
   (port `UI_PORT`, default 8501). It shares Chroma and Valkey with the API.
 
 * Scale: `API_REPLICAS=4 docker compose -f docker-compose.prod.yml up -d --wait`.
-  nginx re-resolves the replicas every 10 s.
+  nginx re-resolves the replicas every 5 s and retries a request on another
+  replica if one does not accept the connection within 1 s.
 * Only nginx publishes a port (`HTTP_PORT`, default 8080). Chroma and Valkey are
   reachable only on the internal network. Put TLS in front (for example Caddy,
   or a free Cloudflare Tunnel) before exposing it to the internet.
