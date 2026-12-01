@@ -108,6 +108,22 @@ separately with `DOCCHAT_API_URL` set to the API's URL (it is an API client
 behind sign-in and needs no other config).
 On k3s, change `ingressClassName` to `traefik`.
 
+## Security
+
+* **Chroma has open advisories with no fix** (see `.pip-audit-baseline`), including
+  remote code execution through the Chroma server API. The deployment is safe only
+  while nothing but the API (and the backup job) can reach Chroma: compose publishes
+  no Chroma port and keeps it on the `backend` network; Kubernetes admits only pods
+  labelled `chroma-client: "true"`. NetworkPolicy is enforced only by CNIs that
+  support it (Calico, Cilium, k3s's default); on a CNI that ignores it, Chroma is
+  reachable from every pod in the cluster.
+* **`/metrics` has no auth.** nginx returns 404 for it and the Ingress routes only the
+  API's own paths; scrape replicas directly inside the network.
+* **Valkey has no password** and holds conversation history: keep it on the internal
+  network exactly like Chroma.
+* **The Streamlit UI** is an API client behind sign-in and is bound to 127.0.0.1;
+  put TLS in front of it before exposing it.
+
 ## Backups and restore
 
 The state that matters is the Chroma data: every uploaded document's chunks and

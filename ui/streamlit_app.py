@@ -15,7 +15,10 @@ import os
 
 import streamlit as st
 
-from ui.api_client import ApiError, DocChatClient
+try:
+    from ui.api_client import ApiError, DocChatClient
+except ImportError:  # run from inside ui/ (e.g. a Space built from this folder)
+    from api_client import ApiError, DocChatClient  # type: ignore[no-redef]
 
 API_URL = os.getenv("DOCCHAT_API_URL", "http://127.0.0.1:8000")
 
@@ -111,7 +114,7 @@ def chat_page() -> None:
     with st.sidebar:
         st.title("📄 DocChat")
         st.caption(f"Signed in as {user.get('name') or user.get('subject')}")
-        if st.button("Sign out", use_container_width=True):
+        if st.button("Sign out", width="stretch"):
             sign_out()
             st.rerun()
         st.divider()
@@ -135,11 +138,11 @@ def chat_page() -> None:
         else:
             st.caption("No documents indexed yet.")
         st.metric("Chunks Indexed", st.session_state.get("chunks", 0))
-        if st.button("🧹 Clear conversation", use_container_width=True):
+        if st.button("🧹 Clear conversation", width="stretch"):
             if call(client().clear_history) is not None:
                 st.session_state.messages = []
                 st.rerun()
-        if st.button("🗑️ Delete my documents", type="secondary", use_container_width=True):
+        if st.button("🗑️ Delete my documents", type="secondary", width="stretch"):
             if call(client().delete_my_documents) is not None:
                 st.session_state.messages = []
                 refresh_documents()
