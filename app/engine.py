@@ -107,23 +107,51 @@ def make_chroma_client():
     return chromadb.PersistentClient(path=settings.chroma_path, settings=chroma_settings)
 
 
-def check_vector_store() -> None:
-    """Readiness: the Chroma server answers and our collection exists.
+class SelfHealingCollection:
+    """A Chroma collection handle that survives the collection being re-created.
 
-    If the collection was re-created (for example by a restore with --replace) it
-    has a new id, so it is looked up again by name and swapped in.
+    Restoring a backup with --replace (or re-creating the collection by hand) gives it
+    a new id, and Chroma rejects calls made with the old one. Every method call that
+    fails is retried once against the collection looked up again by name; if the
+    collection really is gone, the second error propagates.
     """
-    global collection
+
+    def __init__(self, client, name: str, metadata: dict | None = None):
+        self._client = client
+        self._name = name
+        self._metadata = metadata
+        self._inner = client.get_or_create_collection(name=name, metadata=metadata)
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def refresh(self) -> None:
+        self._inner = self._client.get_collection(self._name)
+
+    def __getattr__(self, attr):
+        target = getattr(self._inner, attr)
+        if not callable(target):
+            return target
+
+        def call(*args, **kwargs):
+            try:
+                return getattr(self._inner, attr)(*args, **kwargs)
+            except Exception:  # noqa: BLE001
+                try:
+                    self.refresh()
+                except Exception:  # noqa: BLE001
+                    pass  # not re-created (yet): retry below raises the real error
+                return getattr(self._inner, attr)(*args, **kwargs)
+
+        return call
+
+
+def check_vector_store() -> None:
+    """Readiness: the Chroma server answers and our collection exists."""
     if chroma_client is None or collection is None:
         raise RuntimeError("engine not initialised")
-    try:
-        collection.count()
-    except Exception:  # noqa: BLE001
-        fresh = chroma_client.get_collection(collection_name_for(settings.embed_model))
-        fresh.count()
-        collection = fresh
-        if rag_engine is not None:
-            rag_engine.collection = fresh
+    collection.count()
 
 
 def init() -> None:
@@ -138,8 +166,9 @@ def init() -> None:
         while True:
             try:
                 chroma_client = make_chroma_client()
-                collection = chroma_client.get_or_create_collection(
-                    name=collection_name_for(settings.embed_model),
+                collection = SelfHealingCollection(
+                    chroma_client,
+                    collection_name_for(settings.embed_model),
                     metadata={"hnsw:space": "cosine", "embed_model": settings.embed_model},
                 )
                 break

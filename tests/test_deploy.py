@@ -75,15 +75,22 @@ def test_ready_treats_redis_outage_as_degraded(client, monkeypatch):
     assert r.json()["checks"]["redis"] == "degraded"
 
 
-def test_vector_store_check_recovers_after_collection_is_recreated(client):
+def test_engine_recovers_after_collection_is_recreated(client, pdf_bytes):
     name = engine.collection.name
     engine.chroma_client.delete_collection(name)
     with pytest.raises(Exception):  # noqa: B017 - chromadb's not-found type varies by version
         engine.check_vector_store()
-    engine.chroma_client.create_collection(name, metadata={"hnsw:space": "cosine"})
+    assert client.get("/ready").status_code == 503
+    # Restored (re-created with a new id): readiness and requests work again on
+    # every replica without a restart, even before its next readiness probe.
+    fresh = engine.chroma_client.create_collection(name, metadata={"hnsw:space": "cosine"})
+    fresh.add(ids=["x"], embeddings=[[0.0] * 383 + [1.0]], documents=["d"],
+              metadatas=[{"session_id": "other", "filename": "f.pdf", "page_number": 1}])
+    assert engine.rag_engine.get_chunk_count("other") == 1
     engine.check_vector_store()
-    assert engine.rag_engine.collection is engine.collection
-    assert engine.collection.count() == 0
+    r = client.post("/upload", params={"session_id": "s1"},
+                    files=[("files", ("a.pdf", pdf_bytes(["The repo rate is 6.5%."]), "application/pdf"))])
+    assert r.status_code == 200
 
 
 # --- retrieval ----------------------------------------------------------------------------
