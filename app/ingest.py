@@ -1,6 +1,7 @@
 import time
-import tiktoken
+
 import fitz
+import tiktoken
 from chromadb import Collection
 from chromadb.api.types import Metadata
 
@@ -44,8 +45,8 @@ def _try_tables(pdf_path: str) -> dict[int, str]:
 def _try_ocr(pdf_path: str, page_num: int) -> str:
     """Run OCR on a single page. Returns empty string on failure."""
     try:
-        from pdf2image import convert_from_path
         import pytesseract
+        from pdf2image import convert_from_path
     except ImportError:
         return ""
     try:
@@ -87,7 +88,12 @@ def extract_text_from_pdf(path: str) -> list[dict]:
     return [p for p in pages if p["text"]]
 
 
-def chunk_page(page_text: str, page_number: int, filename: str, session_id: str = "") -> list[dict]:
+def make_chunk_id(session_id: str, filename: str, page_number: int, index: int) -> str:
+    """Chunk ids include the session so two sessions uploading the same file never collide."""
+    return f"{session_id}:{filename}_p{page_number}_c{index}"
+
+
+def chunk_page(page_text: str, page_number: int, filename: str, session_id: str) -> list[dict]:
     """Split page text into overlapping chunks of ~chunk_size tokens."""
     chunks = []
     tokens = tokenizer.encode(page_text, disallowed_special=())
@@ -98,7 +104,7 @@ def chunk_page(page_text: str, page_number: int, filename: str, session_id: str 
         chunk_tokens = tokens[start:end]
         chunk_text = tokenizer.decode(chunk_tokens)
         chunks.append({
-            "chunk_id": f"{filename}_p{page_number}_c{chunk_id}",
+            "chunk_id": make_chunk_id(session_id, filename, page_number, chunk_id),
             "filename": filename,
             "page_number": page_number,
             "text": chunk_text,
@@ -116,9 +122,11 @@ def ingest_pdf(
     filename: str,
     collection: Collection,
     embedder,
-    session_id: str = "",
+    session_id: str,
 ) -> dict:
     """Full pipeline: extract → chunk → embed → upsert to ChromaDB."""
+    if not session_id:
+        raise ValueError("session_id is required")
     start = time.perf_counter()
 
     pages = extract_text_from_pdf(path)
@@ -139,6 +147,8 @@ def ingest_pdf(
 
     embeddings = embedder.encode(texts, show_progress_bar=False).tolist()
 
+    # Re-uploading a file replaces its previous chunks instead of leaving stale ones behind.
+    collection.delete(where={"$and": [{"session_id": session_id}, {"filename": filename}]})
     collection.upsert(ids=ids, embeddings=embeddings, documents=texts, metadatas=metadatas)
 
     elapsed = time.perf_counter() - start

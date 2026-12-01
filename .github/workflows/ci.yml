@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies (CPU torch)
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Cache Hugging Face models
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-all-MiniLM-L6-v2
+
+      - name: Test (including the real MiniLM model)
+        run: pytest
+
+  docker:
+    name: Docker build and smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: docchat:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Start container
+        run: docker run -d --name docchat -p 8000:8000 -e GROQ_API_KEY=dummy docchat:ci
+
+      - name: Wait for /health
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/health; then echo; exit 0; fi
+            sleep 2
+          done
+          docker logs docchat
+          exit 1
+
+      - name: Upload and reset smoke test
+        run: |
+          pip install --quiet PyMuPDF==1.25.3 requests
+          python3 - <<'PY'
+          import fitz, requests
+          doc = fitz.open(); doc.new_page().insert_text((72, 72), "The repo rate is 6.50 percent.")
+          pdf = doc.tobytes()
+          base = "http://127.0.0.1:8000"
+          r = requests.post(f"{base}/upload", params={"session_id": "ci"},
+                            files=[("files", ("ci.pdf", pdf, "application/pdf"))], timeout=60)
+          r.raise_for_status(); print(r.json())
+          h = requests.get(f"{base}/health", params={"session_id": "ci"}, timeout=10).json()
+          assert h["embed_model"] == "all-MiniLM-L6-v2" and h["chunks_indexed"] == 1, h
+          r = requests.post(f"{base}/reset", params={"session_id": "ci"}, timeout=10)
+          r.raise_for_status(); print(r.json())
+          PY
+
+      - name: Container logs
+        if: always()
+        run: docker logs docchat || true

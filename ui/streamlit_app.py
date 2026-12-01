@@ -1,6 +1,7 @@
 import os
-import uuid
 import tempfile
+import uuid
+
 import streamlit as st
 
 import app.engine as engine
@@ -40,6 +41,7 @@ def upload_pdfs(files):
         finally:
             os.unlink(tmp_path)
     if results:
+        engine.rag_engine.invalidate_cache(st.session_state.session_id)
         total = {
             "filename": ", ".join(r["filename"] for r in results),
             "pages": sum(r["pages"] for r in results),
@@ -101,7 +103,7 @@ def main():
         else:
             st.caption("No documents indexed yet.")
         if st.button("🗑️ Clear My Documents", type="secondary", use_container_width=True):
-            engine.rag_engine.reset_collection(st.session_state.session_id)
+            engine.rag_engine.delete_session_documents(st.session_state.session_id)
             st.session_state.indexed_docs = []
             st.session_state.messages = []
             st.session_state.citations_store = {}

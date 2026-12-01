@@ -84,9 +84,11 @@ docchat/
 ├── eval/
 │   ├── questions.json   # 20 Q&A pairs across 5 categories
 │   └── eval.py          # Batch eval runner → CSV with manual grade column
+├── tests/               # pytest suite (API + unit tests)
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt
+├── requirements-dev.txt
 ├── .env.example
 └── README.md
 ```
@@ -95,11 +97,27 @@ docchat/
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/health` | Status + chunk count + indexed docs |
-| POST | `/upload` | Upload 1–5 PDFs (max 20MB each) |
+| GET | `/health?session_id=` | Status, embedding model, and (with a session id) that session's chunk count and docs |
+| POST | `/upload?session_id=` | Upload 1–5 PDFs (max 20MB each) into a session |
 | POST | `/chat` | Ask a question with `{question, session_id}` |
-| POST | `/clear` | Clear conversation history |
-| POST | `/reset` | Delete all indexed documents |
+| POST | `/clear?session_id=` | Clear that session's conversation history |
+| POST | `/reset?session_id=` | Delete that session's documents and history (other sessions are untouched) |
+
+Every document belongs to the `session_id` it was uploaded with, and retrieval only ever searches the caller's own session. `session_id` is required on upload, chat, clear and reset, and must match `^[A-Za-z0-9_-]{1,128}$` (the UI uses a UUID).
+
+## Development
+
+```bash
+pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1   # optional: CPU-only torch
+pip install -r requirements-dev.txt
+ruff check .
+pytest -m "not model"   # fast suite: offline hash embedder, stubbed Groq call
+pytest                  # also loads the real all-MiniLM-L6-v2 model
+```
+
+CI (`.github/workflows/ci.yml`) runs lint and the full test suite, then builds the Docker image and smoke-tests upload, health and reset against the running container.
+
+Embeddings come from `sentence-transformers` (`EMBED_MODEL`, default `all-MiniLM-L6-v2`). The Docker image bakes the model in and runs with the Hugging Face hub offline. `EMBED_MODEL=hash` selects a non-semantic hashing embedder meant only for tests and air-gapped development. Each embedding model gets its own Chroma collection, so switching models never mixes vectors; re-upload documents after a switch.
 
 ## Key Design Decisions
 
@@ -117,8 +135,11 @@ docchat/
 
 ```bash
 # After starting the API (with a document indexed):
-python eval/eval.py --api-url http://localhost:8000 --questions eval/questions.json --output eval/results.csv
+python eval/eval.py --api-url http://localhost:8000 --pdf path/to/test.pdf \
+    --questions eval/questions.json --output eval/results.csv
 ```
+
+Documents are scoped per session, so pass `--pdf` (repeatable) to upload into the eval session, or upload with `session_id=eval-session` yourself.
 
 The eval suite tests:
 - **Factual**: 8 questions answerable from the docs

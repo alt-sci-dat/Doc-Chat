@@ -11,8 +11,8 @@ and writes results CSV with a "Manual Grade" column for human scoring.
 import argparse
 import csv
 import json
-import time
 import sys
+import time
 
 import requests
 
@@ -91,7 +91,22 @@ def main():
     parser.add_argument("--questions", default="eval/questions.json")
     parser.add_argument("--output", default="eval/results.csv")
     parser.add_argument("--session-id", default="eval-session")
+    parser.add_argument(
+        "--pdf", action="append", default=[],
+        help="PDF to upload into the eval session first (repeatable). Documents are scoped per session.",
+    )
     args = parser.parse_args()
+
+    for pdf in args.pdf:
+        with open(pdf, "rb") as fh:
+            resp = requests.post(
+                f"{args.api_url}/upload",
+                params={"session_id": args.session_id},
+                files=[("files", (pdf.rsplit("/", 1)[-1], fh, "application/pdf"))],
+                timeout=300,
+            )
+        resp.raise_for_status()
+        print(f"Uploaded {pdf}: {resp.json()['chunks']} chunks")
 
     questions = load_questions(args.questions)
     print(f"Loaded {len(questions)} questions from {args.questions}")

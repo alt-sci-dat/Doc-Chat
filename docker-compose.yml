@@ -1,28 +1,36 @@
 services:
   api:
     build: .
+    image: docchat:latest
     container_name: docchat-api
     ports:
       - "8000:8000"
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
     volumes:
-      - chroma_data:/app/chroma_db
-      - ./app:/app/app
+      - chroma_data:/data
     env_file:
       - .env
     environment:
-      - CHROMA_PATH=/app/chroma_db
+      - CHROMA_PATH=/data/chroma_db
+    restart: unless-stopped
 
+  # The Streamlit UI runs the engine in-process (see app.py), so it keeps its
+  # own vector store; ChromaDB's on-disk store must not be shared by two processes.
   ui:
-    build: .
+    image: docchat:latest
+    depends_on:
+      - api
     container_name: docchat-ui
     ports:
       - "8501:8501"
-    command: streamlit run ui/streamlit_app.py --server.port 8501 --server.address 0.0.0.0
-    depends_on:
-      - api
+    command: streamlit run app.py --server.port 8501 --server.address 0.0.0.0
+    volumes:
+      - ui_chroma_data:/data
+    env_file:
+      - .env
     environment:
-      - API_URL=http://api:8000
+      - CHROMA_PATH=/data/chroma_db
+    restart: unless-stopped
 
 volumes:
   chroma_data:
+  ui_chroma_data:

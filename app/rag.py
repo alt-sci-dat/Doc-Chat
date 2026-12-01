@@ -1,17 +1,16 @@
+import logging
 import re
+import threading
 import time
-import hashlib
-from functools import lru_cache
 from collections import OrderedDict
-
-from groq import Groq
-from chromadb import Collection
 from typing import Any
+
+from chromadb import Collection
+from groq import Groq
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.config import settings
 from app.models import ChatResponse, Citation
-
 
 SYSTEM_PROMPT = (
     "You are DocChat, a precise document assistant. "
@@ -23,34 +22,58 @@ SYSTEM_PROMPT = (
 )
 
 
+logger = logging.getLogger(__name__)
+
+NO_DOCS_MESSAGE = "No documents have been uploaded yet. Please upload a PDF first."
+EMPTY_QUESTION_MESSAGE = "Please enter a question."
+LLM_UNAVAILABLE_MESSAGE = (
+    "The AI backend is temporarily unavailable (rate limit reached). "
+    "Please try again later or check your GROQ_API_KEY quota."
+)
+
+
 class LRUCache:
+    """Thread-safe LRU cache keyed by (session_id, question)."""
+
     def __init__(self, capacity: int = 100):
-        self.cache = OrderedDict()
+        self.cache: OrderedDict[tuple[str, str], Any] = OrderedDict()
         self.capacity = capacity
+        self._lock = threading.Lock()
 
-    def get(self, key: str):
-        if key in self.cache:
+    def get(self, key: tuple[str, str]):
+        with self._lock:
+            if key in self.cache:
+                self.cache.move_to_end(key)
+                return self.cache[key]
+            return None
+
+    def put(self, key: tuple[str, str], value) -> None:
+        with self._lock:
+            self.cache[key] = value
             self.cache.move_to_end(key)
-            return self.cache[key]
-        return None
+            if len(self.cache) > self.capacity:
+                self.cache.popitem(last=False)
 
-    def put(self, key: str, value):
-        self.cache[key] = value
-        self.cache.move_to_end(key)
-        if len(self.cache) > self.capacity:
-            self.cache.popitem(last=False)
+    def invalidate_session(self, session_id: str) -> None:
+        with self._lock:
+            for key in [k for k in self.cache if k[0] == session_id]:
+                del self.cache[key]
 
 
 class RateLimiter:
+    """Spaces out LLM calls across all threads by at least ``min_interval`` seconds."""
+
     def __init__(self, min_interval: float = 2.0):
         self.min_interval = min_interval
         self.last_call = 0.0
+        self._lock = threading.Lock()
 
-    def wait(self):
-        elapsed = time.time() - self.last_call
-        if elapsed < self.min_interval:
-            time.sleep(self.min_interval - elapsed)
-        self.last_call = time.time()
+    def wait(self) -> None:
+        with self._lock:
+            elapsed = time.monotonic() - self.last_call
+            if elapsed < self.min_interval:
+                time.sleep(self.min_interval - elapsed)
+            self.last_call = time.monotonic()
 
 
 def build_context(chunks: list[dict]) -> str:
@@ -107,16 +130,19 @@ class RAGEngine:
         self.embedder = embedder
         self.client = Groq(api_key=settings.groq_api_key)
         self.sessions: dict[str, list[dict]] = {}
+        self._sessions_lock = threading.Lock()
         self.cache = LRUCache(capacity=50)
         self.rate_limiter = RateLimiter(min_interval=2.0)
 
-    def retrieve(self, query: str, session_id: str = "") -> list[dict]:
+    def retrieve(self, query: str, session_id: str) -> list[dict]:
+        """Return the top-k chunks for ``query``, only ever from ``session_id``'s documents."""
+        if not session_id:
+            raise ValueError("session_id is required")
         query_emb = self.embedder.encode(query).tolist()
-        where_filter = {"session_id": session_id} if session_id else None
         results = self.collection.query(
             query_embeddings=[query_emb],
             n_results=settings.top_k,
-            where=where_filter,
+            where={"session_id": session_id},
         )
         chunks = []
         for i in range(len(results["ids"][0])):
@@ -129,8 +155,9 @@ class RAGEngine:
         return chunks
 
     @retry(
-        stop=stop_after_attempt(5),
-        wait=wait_exponential(multiplier=2, min=2, max=60),
+        stop=stop_after_attempt(settings.max_retries),
+        wait=wait_exponential(multiplier=2, min=2, max=8),
+        reraise=True,
     )
     def _call_llm(self, messages: list[dict]) -> str:
         self.rate_limiter.wait()
@@ -143,64 +170,70 @@ class RAGEngine:
         return resp.choices[0].message.content
 
     def answer(self, question: str, session_id: str) -> ChatResponse:
-        if session_id not in self.sessions:
-            self.sessions[session_id] = []
+        if not session_id:
+            raise ValueError("session_id is required")
+        question = question.strip()
+        if not question:
+            return ChatResponse(answer=EMPTY_QUESTION_MESSAGE, citations=[])
 
-        chunks = self.retrieve(question, session_id)
-
-        if not chunks:
-            return ChatResponse(
-                answer="No documents have been uploaded yet. Please upload a PDF first.",
-                citations=[],
-            )
-
-        cache_key = hashlib.md5(
-            f"{session_id}:{question}".encode()
-        ).hexdigest()
-
+        cache_key = (session_id, question)
         cached = self.cache.get(cache_key)
-        if cached:
+        if cached is not None:
             return cached
 
-        context = build_context(chunks)
-        history = self.sessions[session_id]
-        messages = build_prompt(question, context, history)
+        chunks = self.retrieve(question, session_id)
+        if not chunks:
+            return ChatResponse(answer=NO_DOCS_MESSAGE, citations=[])
+
+        with self._sessions_lock:
+            history = list(self.sessions.get(session_id, []))
+        messages = build_prompt(question, build_context(chunks), history)
 
         try:
             answer_text = self._call_llm(messages)
         except Exception:
-            return ChatResponse(
-                answer="The AI backend is temporarily unavailable (rate limit reached). "
-                       "Please try again later or check your GROQ_API_KEY quota.",
-                citations=[],
-            )
+            logger.exception("LLM call failed for session %s", session_id)
+            return ChatResponse(answer=LLM_UNAVAILABLE_MESSAGE, citations=[])
 
         answer_text, citations = parse_citations(answer_text, chunks)
 
-        self.sessions[session_id].append({"role": "user", "content": question})
-        self.sessions[session_id].append({"role": "assistant", "content": answer_text})
-        if len(self.sessions[session_id]) > 12:
-            self.sessions[session_id] = self.sessions[session_id][-12:]
+        with self._sessions_lock:
+            turns = self.sessions.setdefault(session_id, [])
+            turns.append({"role": "user", "content": question})
+            turns.append({"role": "assistant", "content": answer_text})
+            self.sessions[session_id] = turns[-12:]
 
         response = ChatResponse(answer=answer_text, citations=citations)
         self.cache.put(cache_key, response)
         return response
 
-    def clear_session(self, session_id: str):
-        self.sessions.pop(session_id, None)
+    def clear_session(self, session_id: str) -> None:
+        """Forget the conversation history (documents stay indexed)."""
+        with self._sessions_lock:
+            self.sessions.pop(session_id, None)
+        self.cache.invalidate_session(session_id)
 
-    def get_indexed_docs(self, session_id: str = "") -> list[str]:
-        where_filter = {"session_id": session_id} if session_id else None
-        all_meta = self.collection.get(limit=1000, where=where_filter)["metadatas"]
-        filenames = sorted(set(m["filename"] for m in all_meta if m))
-        return filenames
+    def invalidate_cache(self, session_id: str) -> None:
+        """Drop cached answers after this session's documents change."""
+        self.cache.invalidate_session(session_id)
 
-    def get_chunk_count(self, session_id: str = "") -> int:
-        where_filter = {"session_id": session_id} if session_id else None
-        return len(self.collection.get(where=where_filter, limit=10000)["ids"])
+    def get_indexed_docs(self, session_id: str) -> list[str]:
+        if not session_id:
+            return []
+        metas = self.collection.get(where={"session_id": session_id}, include=["metadatas"])["metadatas"]
+        return sorted({m["filename"] for m in metas if m})
 
-    def reset_collection(self, session_id: str = ""):
-        where_filter = {"session_id": session_id} if session_id else None
-        ids = self.collection.get(where=where_filter)["ids"]
+    def get_chunk_count(self, session_id: str) -> int:
+        if not session_id:
+            return 0
+        return len(self.collection.get(where={"session_id": session_id}, include=[])["ids"])
+
+    def delete_session_documents(self, session_id: str) -> int:
+        """Delete every chunk owned by ``session_id`` and its history. Returns the chunk count removed."""
+        if not session_id:
+            raise ValueError("session_id is required")
+        ids = self.collection.get(where={"session_id": session_id}, include=[])["ids"]
         if ids:
             self.collection.delete(ids=ids)
+        self.clear_session(session_id)
+        return len(ids)
