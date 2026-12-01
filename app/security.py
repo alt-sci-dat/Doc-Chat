@@ -1,8 +1,8 @@
 """Request-level protections for the HTTP API: API-key auth, rate limiting, body limits.
 
-Everything here is in-process and dependency-free. The rate limiter keeps its state in
-memory, so limits apply per worker process; when running several replicas or workers,
-put a shared limiter (API gateway, or a Redis-backed limiter) in front as well.
+`RateLimiter` keeps its state in memory, so its limits apply per worker process.
+`RedisRateLimiter` keeps the same token buckets in Redis/Valkey, so every replica
+draws from one budget per caller; `build_rate_limiter` picks it when REDIS_URL is set.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import math
 import threading
 import time
@@ -19,6 +20,8 @@ from dataclasses import dataclass
 from starlette.exceptions import HTTPException
 
 API_KEY_HEADER = "X-API-Key"
+
+logger = logging.getLogger(__name__)
 
 
 class APIKeyAuth:
@@ -112,6 +115,81 @@ class RateLimiter:
             oldest = sorted(self._buckets, key=lambda k: self._buckets[k].updated)
             for k in oldest[: len(oldest) // 2]:
                 del self._buckets[k]
+
+
+# Token bucket as one atomic script. It uses the Redis server clock, so replicas with
+# skewed clocks still agree. Returns the wait in seconds (0 when allowed) as a string,
+# because Redis truncates Lua numbers to integers.
+_TOKEN_BUCKET_LUA = """
+local rate = tonumber(ARGV[1])
+local capacity = tonumber(ARGV[2])
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local state = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local tokens = tonumber(state[1])
+local ts = tonumber(state[2])
+if tokens == nil or ts == nil then
+  tokens = capacity
+  ts = now
+end
+tokens = math.min(capacity, tokens + math.max(0, now - ts) * rate)
+local wait = 0
+if tokens >= 1 then
+  tokens = tokens - 1
+else
+  wait = (1 - tokens) / rate
+end
+redis.call('HSET', KEYS[1], 'tokens', tostring(tokens), 'ts', tostring(now))
+redis.call('EXPIRE', KEYS[1], math.ceil(capacity / rate) + 1)
+return tostring(wait)
+"""
+
+
+class RedisRateLimiter:
+    """Token bucket per caller shared by every replica through Redis/Valkey.
+
+    Same contract as `RateLimiter`. If Redis is unreachable it falls back to an
+    in-process bucket (fail open to per-replica limits, not to no limits) and logs
+    a warning at most once a minute.
+    """
+
+    def __init__(self, per_minute: int, client, *, prefix: str = "ratelimit:"):
+        self.per_minute = per_minute
+        self._rate = per_minute / 60.0
+        self._client = client
+        self._prefix = prefix
+        self._script = client.register_script(_TOKEN_BUCKET_LUA) if per_minute > 0 else None
+        self._fallback = RateLimiter(per_minute)
+        self._last_warning = 0.0
+
+    @property
+    def enabled(self) -> bool:
+        return self.per_minute > 0
+
+    def acquire(self, key: str) -> float:
+        if not self.enabled:
+            return 0.0
+        try:
+            wait = self._script(keys=[self._prefix + key], args=[self._rate, self.per_minute])
+            return float(wait)
+        except Exception as exc:  # noqa: BLE001 - any Redis failure degrades to local limits
+            now = time.monotonic()
+            if now - self._last_warning > 60:
+                self._last_warning = now
+                logger.warning("Shared rate limiter unavailable (%s); using per-replica limits", exc)
+            return self._fallback.acquire(key)
+
+    def ping(self) -> bool:
+        return bool(self._client.ping())
+
+
+def build_rate_limiter(per_minute: int, redis_url: str | None):
+    """`RedisRateLimiter` when REDIS_URL is set, else the in-process `RateLimiter`."""
+    if not redis_url:
+        return RateLimiter(per_minute)
+    from app.state import redis_client
+
+    return RedisRateLimiter(per_minute, redis_client(redis_url), prefix="docchat:ratelimit:")
 
 
 def retry_after_header(seconds: float) -> str:

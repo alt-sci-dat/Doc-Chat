@@ -8,3 +8,8 @@ chroma_db/
 tests/
 eval/results.csv
 *.log
+deploy
+loadtest
+backups
+results
+docker-compose*.yml

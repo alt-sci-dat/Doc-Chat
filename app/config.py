@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings
 
@@ -33,6 +35,26 @@ class Settings(BaseSettings):
     upload_timeout_s: float = Field(300.0, gt=0)
     # Network timeout for a single Groq call (retries are handled by MAX_RETRIES).
     llm_timeout_s: float = Field(30.0, gt=0)
+
+    # --- Production deployment (see docs/DEPLOYMENT.md) ---
+    # With CHROMA_HOST set, documents live on a shared Chroma server instead of the
+    # embedded store at CHROMA_PATH, so every replica (and the UI) sees the same data.
+    chroma_host: str = ""
+    chroma_port: int = Field(8000, gt=0)
+    chroma_ssl: bool = False
+    # Optional bearer token sent to the Chroma server (or an auth proxy in front of it).
+    chroma_auth_token: str = ""
+    # With REDIS_URL set (Redis or Valkey), rate limits, conversation history and the
+    # answer cache are shared by all replicas. Without it they are per process.
+    redis_url: str = ""
+    # How long an idle session's history and cached answers are kept in Redis.
+    session_ttl_s: int = Field(86_400, gt=0)
+    # Minimum gap between LLM calls per process (Groq free-tier pacing). 0 disables.
+    llm_min_interval_s: float = Field(2.0, ge=0)
+    # "groq" for real traffic. "fake" returns a canned answer after FAKE_LLM_LATENCY_S;
+    # it exists only for load tests.
+    llm_provider: Literal["groq", "fake"] = "groq"
+    fake_llm_latency_s: float = Field(0.0, ge=0)
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 

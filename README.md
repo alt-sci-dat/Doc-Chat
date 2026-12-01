@@ -130,7 +130,9 @@ The API is locked down by default. All limits are environment variables (see `.e
 
 Unauthenticated uploads are rejected before the body is read. Endpoints are `async`; PDF parsing, embedding, ChromaDB and Groq calls run in the threadpool, so one slow request does not stall the others. A request that times out returns `504` while its worker thread finishes in the background.
 
-The rate limiter, like sessions and the answer cache, lives in process memory: run one uvicorn worker per container and scale with replicas behind a gateway that also rate-limits. Session ids are not tied to API keys, so every key holder is trusted with any session id it knows; treat keys as per-application credentials, not per-end-user ones.
+`GET /health` is liveness only; `GET /ready` is readiness (engine loaded, Chroma reachable; Valkey reported as `degraded` without failing). Run one uvicorn worker per container and scale with replicas. For more than one replica set `CHROMA_HOST` (shared Chroma server) and `REDIS_URL` (Redis or Valkey: shared rate limits, conversation history and answer cache); otherwise each process keeps its own. The production docker compose and Kubernetes setups, backups and load-test results are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) and [docs/LOAD_TEST.md](docs/LOAD_TEST.md).
+
+Session ids are not tied to API keys, so every key holder is trusted with any session id it knows; treat keys as per-application credentials, not per-end-user ones.
 
 ## Development
 
@@ -196,6 +198,8 @@ Results from 50-page test PDF (each page contains RBI financial facts). The 5 "f
 | OOD query → explicit refusal | ✅ **6/7 OOD** correctly refused |
 
 ## Deployment (Free Tier)
+
+Free single-instance hosts are fine for a demo, but their disks are ephemeral, so uploaded documents are lost on every restart. For a persistent, multi-replica deployment (docker compose or Kubernetes, still free and open source) see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ### 1. FastAPI Backend → Koyeb
 

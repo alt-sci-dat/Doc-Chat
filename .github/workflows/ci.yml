@@ -17,6 +17,18 @@ jobs:
     name: Lint and test
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Real Valkey and Chroma for the shared-state and backup/restore tests.
+    services:
+      valkey:
+        image: valkey/valkey:8.1-alpine
+        ports: ["6379:6379"]
+      chroma:
+        image: chromadb/chroma:1.5.9
+        ports: ["8001:8000"]
+    env:
+      TEST_REDIS_URL: redis://localhost:6379/0
+      CHROMA_TEST_HOST: localhost
+      CHROMA_TEST_PORT: "8001"
     steps:
       - uses: actions/checkout@v4
 

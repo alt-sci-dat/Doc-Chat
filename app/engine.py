@@ -12,8 +12,9 @@ import logging
 import re
 import threading
 
+import chromadb
 import numpy as np
-from chromadb import PersistentClient
+from chromadb.config import Settings as ChromaSettings
 
 from app.config import settings
 from app.rag import RAGEngine
@@ -85,13 +86,50 @@ def collection_name_for(model_name: str) -> str:
     return f"docchat-{slug}"[:63]
 
 
+def make_chroma_client():
+    """HTTP client for a shared Chroma server when CHROMA_HOST is set, else the
+    embedded on-disk store at CHROMA_PATH (usable by one process only)."""
+    chroma_settings = ChromaSettings(anonymized_telemetry=False)
+    if settings.chroma_host:
+        headers = None
+        if settings.chroma_auth_token:
+            headers = {"Authorization": f"Bearer {settings.chroma_auth_token}"}
+        return chromadb.HttpClient(
+            host=settings.chroma_host,
+            port=settings.chroma_port,
+            ssl=settings.chroma_ssl,
+            headers=headers,
+            settings=chroma_settings,
+        )
+    return chromadb.PersistentClient(path=settings.chroma_path, settings=chroma_settings)
+
+
+def check_vector_store() -> None:
+    """Readiness: the Chroma server answers and our collection exists.
+
+    If the collection was re-created (for example by a restore with --replace) it
+    has a new id, so it is looked up again by name and swapped in.
+    """
+    global collection
+    if chroma_client is None or collection is None:
+        raise RuntimeError("engine not initialised")
+    try:
+        collection.count()
+    except Exception:  # noqa: BLE001
+        fresh = chroma_client.get_collection(collection_name_for(settings.embed_model))
+        fresh.count()
+        collection = fresh
+        if rag_engine is not None:
+            rag_engine.collection = fresh
+
+
 def init() -> None:
     global collection, chroma_client, embedder, rag_engine
     with _init_lock:
         if model_ready.is_set():
             return
         embedder = build_embedder(settings.embed_model)
-        chroma_client = PersistentClient(path=settings.chroma_path)
+        chroma_client = make_chroma_client()
         collection = chroma_client.get_or_create_collection(
             name=collection_name_for(settings.embed_model),
             metadata={"hnsw:space": "cosine", "embed_model": settings.embed_model},
