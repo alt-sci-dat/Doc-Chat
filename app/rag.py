@@ -74,6 +74,7 @@ class RateLimiter:
             if elapsed < self.min_interval:
                 time.sleep(self.min_interval - elapsed)
             self.last_call = time.monotonic()
+            self.last_call = time.monotonic()
 
 
 def build_context(chunks: list[dict]) -> str:
@@ -128,7 +129,10 @@ class RAGEngine:
     def __init__(self, collection: Collection, embedder: Any):
         self.collection = collection
         self.embedder = embedder
-        self.client = Groq(api_key=settings.groq_api_key)
+        # Retries are handled by tenacity in _call_llm, so the SDK's own are off.
+        self.client = Groq(
+            api_key=settings.groq_api_key, timeout=settings.llm_timeout_s, max_retries=0
+        )
         self.sessions: dict[str, list[dict]] = {}
         self._sessions_lock = threading.Lock()
         self.cache = LRUCache(capacity=50)

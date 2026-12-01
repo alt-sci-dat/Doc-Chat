@@ -2,7 +2,8 @@
 Eval harness for DocChat.
 
 Usage:
-    python eval/eval.py --api-url http://localhost:8000 --questions eval/questions.json --output eval/results.csv
+    DOCCHAT_API_KEY=... python eval/eval.py --api-url http://localhost:8000 \
+        --questions eval/questions.json --output eval/results.csv
 
 Reads questions.json, sends each question to /chat, records response metrics,
 and writes results CSV with a "Manual Grade" column for human scoring.
@@ -11,6 +12,7 @@ and writes results CSV with a "Manual Grade" column for human scoring.
 import argparse
 import csv
 import json
+import os
 import sys
 import time
 
@@ -22,14 +24,15 @@ def load_questions(path: str) -> list[dict]:
         return json.load(f)
 
 
-def run_question(q: dict, api_url: str, session_id: str) -> dict:
+def run_question(q: dict, api_url: str, session_id: str, headers: dict | None = None) -> dict:
     question = q["question"]
     start = time.perf_counter()
     try:
         resp = requests.post(
             f"{api_url}/chat",
             json={"question": question, "session_id": session_id},
-            timeout=30,
+            headers=headers,
+            timeout=90,
         )
         elapsed = round(time.perf_counter() - start, 2)
 
@@ -92,16 +95,22 @@ def main():
     parser.add_argument("--output", default="eval/results.csv")
     parser.add_argument("--session-id", default="eval-session")
     parser.add_argument(
+        "--api-key", default=os.environ.get("DOCCHAT_API_KEY", ""),
+        help="Value for the X-API-Key header (default: $DOCCHAT_API_KEY).",
+    )
+    parser.add_argument(
         "--pdf", action="append", default=[],
         help="PDF to upload into the eval session first (repeatable). Documents are scoped per session.",
     )
     args = parser.parse_args()
+    headers = {"X-API-Key": args.api_key} if args.api_key else {}
 
     for pdf in args.pdf:
         with open(pdf, "rb") as fh:
             resp = requests.post(
                 f"{args.api_url}/upload",
                 params={"session_id": args.session_id},
+                headers=headers,
                 files=[("files", (pdf.rsplit("/", 1)[-1], fh, "application/pdf"))],
                 timeout=300,
             )
@@ -115,7 +124,7 @@ def main():
     for q in questions:
         print(f"  [{q['id']:>2}] {q['category']:>12}: {q['question'][:60]}...", end=" ")
         sys.stdout.flush()
-        result = run_question(q, args.api_url, args.session_id)
+        result = run_question(q, args.api_url, args.session_id, headers)
         status = "✓" if not result["error"] else f"✗ {result['error']}"
         print(f"{status} ({result['time_sec']}s)")
 
