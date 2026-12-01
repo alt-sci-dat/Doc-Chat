@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, File, HTTPException, Path, Security, UploadFile
@@ -65,6 +66,10 @@ authenticator, auth_config_error = _build_authenticator()
 limiter = build_rate_limiter(settings.rate_limit_per_minute, settings.redis_url)
 # How long one readiness check may take before the replica is reported not ready.
 READY_CHECK_TIMEOUT_S = 3.0
+# Readiness checks get their own threads. On the shared threadpool, a burst of
+# uploads (each holding a thread for seconds) made the check wait for a free
+# thread, time out and report a healthy replica as not ready.
+_ready_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ready")
 
 
 @asynccontextmanager
@@ -205,7 +210,10 @@ async def ready() -> JSONResponse:
     else:
         for name, check in checks.items():
             try:
-                await asyncio.wait_for(run_in_threadpool(check), timeout=READY_CHECK_TIMEOUT_S)
+                loop = asyncio.get_running_loop()
+                await asyncio.wait_for(
+                    loop.run_in_executor(_ready_executor, check), timeout=READY_CHECK_TIMEOUT_S
+                )
                 results[name] = "ok"
             except Exception as exc:  # noqa: BLE001 - any failure means not ready
                 logger.warning("Readiness check %s failed: %s", name, exc)
