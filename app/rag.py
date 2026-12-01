@@ -7,10 +7,12 @@ from typing import Any
 
 from chromadb import Collection
 from groq import Groq
+from opentelemetry import trace
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.config import settings
 from app.models import ChatResponse, Citation
+from app.observability import METRICS, record_llm_usage
 
 SYSTEM_PROMPT = (
     "You are DocChat, a precise document assistant. "
@@ -23,6 +25,7 @@ SYSTEM_PROMPT = (
 
 
 logger = logging.getLogger(__name__)
+tracer = trace.get_tracer(__name__)
 
 NO_DOCS_MESSAGE = "No documents have been uploaded yet. Please upload a PDF first."
 EMPTY_QUESTION_MESSAGE = "Please enter a question."
@@ -138,19 +141,26 @@ class RAGEngine:
         """Return the top-k chunks for ``query``, only ever from ``session_id``'s documents."""
         if not session_id:
             raise ValueError("session_id is required")
-        query_emb = self.embedder.encode(query).tolist()
-        results = self.collection.query(
-            query_embeddings=[query_emb],
-            n_results=settings.top_k,
-            where={"session_id": session_id},
-        )
+        with tracer.start_as_current_span("rag.retrieve") as span:
+            span.set_attribute("rag.top_k", settings.top_k)
+            query_emb = self.embedder.encode(query).tolist()
+            results = self.collection.query(
+                query_embeddings=[query_emb],
+                n_results=settings.top_k,
+                where={"session_id": session_id},
+            )
+            span.set_attribute("rag.documents_retrieved", len(results["ids"][0]))
+        ids = results["ids"][0]
+        metadatas = (results["metadatas"] or [[]])[0]
+        documents = (results["documents"] or [[]])[0]
+        distances = (results["distances"] or [[]])[0]
         chunks = []
-        for i in range(len(results["ids"][0])):
+        for i in range(len(ids)):
             chunks.append({
-                "id": results["ids"][0][i],
-                "metadata": results["metadatas"][0][i],
-                "document": results["documents"][0][i],
-                "distance": results["distances"][0][i] if results.get("distances") else 0,
+                "id": ids[i],
+                "metadata": metadatas[i],
+                "document": documents[i],
+                "distance": distances[i] if i < len(distances) else 0,
             })
         return chunks
 
@@ -161,13 +171,34 @@ class RAGEngine:
     )
     def _call_llm(self, messages: list[dict]) -> str:
         self.rate_limiter.wait()
-        resp = self.client.chat.completions.create(
-            model=settings.llm_model,
-            messages=messages,
-            temperature=0,
-            max_tokens=1024,
-        )
-        return resp.choices[0].message.content
+        model = settings.llm_model
+        with tracer.start_as_current_span("llm.groq") as span:
+            span.set_attribute("gen_ai.system", "groq")
+            span.set_attribute("gen_ai.request.model", model)
+            start = time.perf_counter()
+            try:
+                resp = self.client.chat.completions.create(
+                    model=model,
+                    messages=messages,  # type: ignore[arg-type]  # plain role/content dicts
+                    temperature=0,
+                    max_tokens=1024,
+                )
+            except Exception as exc:
+                METRICS.llm_calls.labels("groq", model, "error").inc()
+                span.record_exception(exc)
+                span.set_status(trace.Status(trace.StatusCode.ERROR, str(exc)))
+                raise
+            finally:
+                METRICS.llm_latency.labels("groq", model).observe(time.perf_counter() - start)
+            METRICS.llm_calls.labels("groq", model, "success").inc()
+            usage = resp.usage
+            record_llm_usage(
+                "groq",
+                model,
+                usage.prompt_tokens if usage else 0,
+                usage.completion_tokens if usage else 0,
+            )
+            return resp.choices[0].message.content or ""
 
     def answer(self, question: str, session_id: str) -> ChatResponse:
         if not session_id:
@@ -178,6 +209,7 @@ class RAGEngine:
 
         cache_key = (session_id, question)
         cached = self.cache.get(cache_key)
+        METRICS.cache_lookups.labels("hit" if cached is not None else "miss").inc()
         if cached is not None:
             return cached
 
@@ -193,6 +225,7 @@ class RAGEngine:
             answer_text = self._call_llm(messages)
         except Exception:
             logger.exception("LLM call failed for session %s", session_id)
+            METRICS.llm_unavailable.inc()
             return ChatResponse(answer=LLM_UNAVAILABLE_MESSAGE, citations=[])
 
         answer_text, citations = parse_citations(answer_text, chunks)
@@ -220,8 +253,8 @@ class RAGEngine:
     def get_indexed_docs(self, session_id: str) -> list[str]:
         if not session_id:
             return []
-        metas = self.collection.get(where={"session_id": session_id}, include=["metadatas"])["metadatas"]
-        return sorted({m["filename"] for m in metas if m})
+        metas = self.collection.get(where={"session_id": session_id}, include=["metadatas"])["metadatas"] or []
+        return sorted({str(m["filename"]) for m in metas if m})
 
     def get_chunk_count(self, session_id: str) -> int:
         if not session_id:

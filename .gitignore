@@ -7,3 +7,6 @@ chroma_db/
 *.log
 eval/results.csv
 .git/
+.coverage
+coverage.xml
+.mypy_cache/

@@ -24,6 +24,7 @@ from app.models import (
     StatusResponse,
     UploadResponse,
 )
+from app.observability import METRICS, install_observability
 from app.rag import RAGEngine
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="DocChat", version="1.1.0", lifespan=lifespan)
+install_observability(app)
 
 _origins = settings.cors_origin_list
 app.add_middleware(
@@ -105,7 +107,7 @@ def upload(
             tmp.write(contents)
             tmp_path = tmp.name
         try:
-            results.append(ingest_pdf(tmp_path, filename, engine.collection, engine.embedder, session_id))
+            results.append(ingest_pdf(tmp_path, filename, rag.collection, rag.embedder, session_id))
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
         except Exception as e:
@@ -115,6 +117,12 @@ def upload(
             os.unlink(tmp_path)
 
     rag.invalidate_cache(session_id)
+    METRICS.ingested_pages.inc(sum(r["pages"] for r in results))
+    METRICS.ingested_chunks.inc(sum(r["chunks"] for r in results))
+    logger.info(
+        "Documents ingested",
+        extra={"files": len(results), "pages": sum(r["pages"] for r in results), "chunks": sum(r["chunks"] for r in results)},
+    )
     return UploadResponse(
         filename=", ".join(r["filename"] for r in results),
         pages=sum(r["pages"] for r in results),
