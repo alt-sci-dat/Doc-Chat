@@ -1,7 +1,7 @@
 import time
 from typing import Any
 
-import fitz
+import pymupdf
 import tiktoken
 from chromadb.api.types import Metadata
 
@@ -65,7 +65,7 @@ def extract_text_from_pdf(path: str) -> list[dict]:
     3. Tesseract OCR fallback for scanned/image pages
     """
     table_content = _try_tables(path)
-    doc = fitz.open(path)
+    doc = pymupdf.open(path)
     pages = []
     for page_num in range(doc.page_count):
         pn = page_num + 1
