@@ -29,6 +29,9 @@ spec:
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
+          # Service-link env vars (CHROMA_PORT=tcp://...) would clash with app
+          # and Chroma settings of the same name.
+          enableServiceLinks: false
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001

@@ -26,6 +26,9 @@ spec:
       automountServiceAccountToken: false
       # Room for in-flight uploads (UPLOAD_TIMEOUT_S) to finish on scale-down.
       terminationGracePeriodSeconds: 120
+      # Service-link env vars (CHROMA_PORT=tcp://...) would clash with app
+      # and Chroma settings of the same name.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

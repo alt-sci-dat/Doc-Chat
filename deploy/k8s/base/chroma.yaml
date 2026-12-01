@@ -23,6 +23,9 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: chroma}
     spec:
+      # Service-link env vars (CHROMA_PORT=tcp://...) would clash with app
+      # and Chroma settings of the same name.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

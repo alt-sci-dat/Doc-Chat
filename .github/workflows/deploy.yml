@@ -291,3 +291,5 @@ jobs:
           kubectl -n docchat get all,pvc,events || true
           kubectl -n docchat describe pods || true
           kubectl -n docchat logs -l app.kubernetes.io/name=api --tail=100 || true
+          kubectl -n docchat logs statefulset/chroma --tail=50 || true
+          kubectl -n docchat logs statefulset/chroma --previous --tail=50 || true
