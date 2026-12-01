@@ -301,3 +301,13 @@ def test_metrics_is_not_public():
     paths = [p["path"] for r in ingress["spec"]["rules"] for p in r["http"]["paths"]]
     assert "/" not in paths and "/metrics" not in paths
     assert {"/chat", "/upload", "/health"} <= set(paths)
+
+
+def test_ready_check_does_not_use_the_shared_threadpool(client, monkeypatch):
+    """Uploads saturating the request threadpool must not make /ready time out."""
+    import threading
+
+    seen = []
+    monkeypatch.setattr(engine, "check_vector_store", lambda: seen.append(threading.current_thread().name))
+    assert client.get("/ready").status_code == 200
+    assert seen and seen[0].startswith("ready")
