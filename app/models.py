@@ -1,8 +1,7 @@
 from pydantic import BaseModel, Field
 
-# Session ids are opaque client-generated tokens (the UI uses UUID4). Restricting
-# the alphabet keeps them safe to embed in chunk ids and log lines.
-SESSION_ID_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
+# Owner ids are derived from the authenticated user (see app.auth.Principal.id).
+OWNER_ID_PATTERN = r"^u_[0-9a-f]{32}$"
 
 
 class UploadResponse(BaseModel):
@@ -14,7 +13,6 @@ class UploadResponse(BaseModel):
 
 class ChatRequest(BaseModel):
     question: str = Field(..., max_length=4096)
-    session_id: str = Field(..., pattern=SESSION_ID_PATTERN)
 
 
 class Citation(BaseModel):
@@ -33,8 +31,28 @@ class HealthResponse(BaseModel):
     status: str = "ok"
     model_ready: bool = False
     embed_model: str
+
+
+class DocumentsResponse(BaseModel):
+    """The caller's own indexed documents."""
+
     chunks_indexed: int
     docs_ingested: list[str]
+
+
+class MeResponse(BaseModel):
+    id: str
+    subject: str
+    issuer: str
+    name: str
+    roles: list[str]
+
+
+class OwnerSummary(BaseModel):
+    owner_id: str
+    label: str
+    documents: list[str]
+    chunks: int
 
 
 class StatusResponse(BaseModel):

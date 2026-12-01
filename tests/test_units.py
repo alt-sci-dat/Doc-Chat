@@ -30,7 +30,7 @@ def test_collection_name_is_per_model():
     assert collection_name_for("sentence-transformers/all-MiniLM-L6-v2") == "docchat-all-minilm-l6-v2"
 
 
-def test_chunk_ids_include_session_and_overlap(monkeypatch):
+def test_chunk_ids_include_owner_and_overlap(monkeypatch):
     monkeypatch.setattr("app.ingest.settings.chunk_size", 10)
     monkeypatch.setattr("app.ingest.settings.chunk_overlap", 2)
     text = " ".join(f"word{i}" for i in range(40))
@@ -53,7 +53,7 @@ def test_lru_cache_eviction_and_invalidation():
     c.put(("b", "q1"), 2)
     c.put(("a", "q2"), 3)
     assert c.get(("a", "q1")) is None  # evicted
-    c.invalidate_session("a")
+    c.invalidate_owner("a")
     assert c.get(("a", "q2")) is None
     assert c.get(("b", "q1")) == 2
 
