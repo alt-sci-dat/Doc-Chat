@@ -64,16 +64,18 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Start container
-        run: docker run -d --name docchat -p 8000:8000 -e GROQ_API_KEY=dummy -e API_KEYS=ci-key docchat:ci
+        run: |
+          docker run -d --name docchat -p 8000:8000 -e GROQ_API_KEY=dummy \
+            -e AUTH_MODE=dev -e DEV_JWT_SECRET=ci-only-secret-0123456789abcdef0123 docchat:ci
 
-      - name: Container refuses to start without API keys
+      - name: Container refuses to start without an identity provider configured
         run: |
           set +e
           timeout 120 docker run --rm -e GROQ_API_KEY=dummy docchat:ci
           rc=$?
           echo "exit code: $rc"
           if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
-            echo "::error::container started without API_KEYS"; exit 1
+            echo "::error::container started without OIDC_ISSUER/OIDC_AUDIENCE"; exit 1
           fi
 
       - name: Wait for /health
@@ -85,24 +87,33 @@ jobs:
           docker logs docchat
           exit 1
 
-      - name: Upload and reset smoke test
+      - name: Upload, ownership and reset smoke test
         run: |
           pip install --quiet PyMuPDF==1.25.3 requests
+          export USER_TOKEN=$(docker exec docchat python -m app.auth mint --sub ci-user)
+          export OTHER_TOKEN=$(docker exec docchat python -m app.auth mint --sub ci-other)
+          export ADMIN_TOKEN=$(docker exec docchat python -m app.auth mint --sub ci-admin --role admin)
           python3 - <<'PY'
-          import fitz, requests
+          import os, fitz, requests
           doc = fitz.open(); doc.new_page().insert_text((72, 72), "The repo rate is 6.50 percent.")
           pdf = doc.tobytes()
           base = "http://127.0.0.1:8000"
-          auth = {"X-API-Key": "ci-key"}
-          r = requests.post(f"{base}/upload", params={"session_id": "ci"},
-                            files=[("files", ("ci.pdf", pdf, "application/pdf"))], timeout=60)
+          bearer = lambda name: {"Authorization": f"Bearer {os.environ[name]}"}
+          user, other, admin = bearer("USER_TOKEN"), bearer("OTHER_TOKEN"), bearer("ADMIN_TOKEN")
+          files = [("files", ("ci.pdf", pdf, "application/pdf"))]
+          r = requests.post(f"{base}/upload", files=files, timeout=60)
           assert r.status_code == 401, r.status_code
-          r = requests.post(f"{base}/upload", params={"session_id": "ci"}, headers=auth,
-                            files=[("files", ("ci.pdf", pdf, "application/pdf"))], timeout=60)
+          r = requests.post(f"{base}/upload", headers=user, files=files, timeout=60)
           r.raise_for_status(); print(r.json())
-          h = requests.get(f"{base}/health", params={"session_id": "ci"}, headers=auth, timeout=10).json()
-          assert h["embed_model"] == "all-MiniLM-L6-v2" and h["chunks_indexed"] == 1, h
-          r = requests.post(f"{base}/reset", params={"session_id": "ci"}, headers=auth, timeout=10)
+          assert requests.get(f"{base}/health", timeout=10).json()["embed_model"] == "all-MiniLM-L6-v2"
+          d = requests.get(f"{base}/documents", headers=user, timeout=10).json()
+          assert d["chunks_indexed"] == 1, d
+          d = requests.get(f"{base}/documents", headers=other, timeout=10).json()
+          assert d["chunks_indexed"] == 0, d
+          assert requests.get(f"{base}/admin/owners", headers=user, timeout=10).status_code == 403
+          owners = requests.get(f"{base}/admin/owners", headers=admin, timeout=10).json()
+          assert [o["chunks"] for o in owners] == [1], owners
+          r = requests.post(f"{base}/reset", headers=user, timeout=10)
           r.raise_for_status(); print(r.json())
           PY
 

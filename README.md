@@ -47,7 +47,7 @@ graph LR
 
 ```bash
 cd docchat
-cp .env.example .env   # add your GROQ_API_KEY and an API_KEYS value
+cp .env.example .env   # add your GROQ_API_KEY; for local dev set AUTH_MODE=dev and a DEV_JWT_SECRET
 bash setup.sh           # creates venv, installs deps
 source .venv/bin/activate
 uvicorn app.main:app --reload    # API on :8000
@@ -62,7 +62,7 @@ streamlit run streamlit_app.py   # UI on :8501
 ### Or with Docker
 
 ```bash
-cp .env.example .env   # set GROQ_API_KEY and API_KEYS
+cp .env.example .env   # set GROQ_API_KEY, and OIDC_* (or AUTH_MODE=dev + DEV_JWT_SECRET)
 docker-compose up --build
 ```
 
@@ -97,31 +97,68 @@ docchat/
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/health?session_id=` | Status, embedding model, and (with a session id) that session's chunk count and docs |
-| POST | `/upload?session_id=` | Upload 1–5 PDFs (max 20MB each) into a session |
-| POST | `/chat` | Ask a question with `{question, session_id}` |
-| POST | `/clear?session_id=` | Clear that session's conversation history |
-| POST | `/reset?session_id=` | Delete that session's documents and history (other sessions are untouched) |
+| GET | `/health` | Liveness: status and embedding model. No auth, no user data. |
+| GET | `/me` | The caller's user id, name and roles |
+| GET | `/documents` | The caller's indexed documents and chunk count |
+| POST | `/upload` | Upload 1–5 PDFs (max 20MB each) as the caller's documents |
+| POST | `/chat` | Ask a question about the caller's documents with `{question}` |
+| POST | `/clear` | Clear the caller's conversation history |
+| POST | `/reset` | Delete the caller's documents and history (other users are untouched) |
+| GET | `/admin/owners` | **Admin.** Every user with documents: owner id, name, documents, chunk count |
+| POST | `/admin/owners/{owner_id}/reset` | **Admin.** Delete one user's documents and history |
 
-Every endpoint except plain `GET /health` needs an `X-API-Key` header with one of the keys in `API_KEYS`:
+Every endpoint except `GET /health` needs `Authorization: Bearer <token>`:
 
 ```bash
-curl -X POST "http://localhost:8000/upload?session_id=demo" -H "X-API-Key: $KEY" -F "files=@paper.pdf"
-curl -X POST http://localhost:8000/chat -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
-  -d '{"question": "What is the main finding?", "session_id": "demo"}'
+TOKEN=$(python -m app.auth mint --sub alice)        # dev mode; in production, a token from your IdP
+curl -X POST http://localhost:8000/upload -H "Authorization: Bearer $TOKEN" -F "files=@paper.pdf"
+curl -X POST http://localhost:8000/chat -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"question": "What is the main finding?"}'
 ```
 
-Every document belongs to the `session_id` it was uploaded with, and retrieval only ever searches the caller's own session. `session_id` is required on upload, chat, clear and reset, and must match `^[A-Za-z0-9_-]{1,128}$` (the UI uses a UUID).
+Every document belongs to the user who uploaded it, identified by the token's issuer and `sub` (not by anything the client sends). Retrieval, `/documents`, `/clear` and `/reset` only ever touch the caller's own documents, and a new token for the same user sees the same documents.
 
-## Running in production
+## Authentication and roles
 
-The API is locked down by default. All limits are environment variables (see `.env.example`):
+Each caller is a user with a role:
+
+| Role | Can call |
+|---|---|
+| `user` | `/me`, `/documents`, `/upload`, `/chat`, `/clear`, `/reset` (own data only) |
+| `admin` | everything a user can, plus `/admin/*` |
+
+`AUTH_MODE` picks where tokens come from:
+
+| Mode | Use | Tokens |
+|---|---|---|
+| `oidc` *(default)* | Production | Access tokens from your OpenID Connect provider (Microsoft Entra ID, Okta, Keycloak, Auth0, Google). The API discovers the provider's signing keys from `OIDC_ISSUER`, caches them, and checks signature, `iss`, `aud`, `exp` and `nbf`. Only asymmetric algorithms are accepted. |
+| `dev` | Local development, CI | HS256 tokens signed with `DEV_JWT_SECRET` (32+ chars). Mint one with `python -m app.auth mint --sub alice [--role admin] [--name "Alice"] [--ttl 3600]`. |
+| `none` | Local only | No authentication; every caller is the same anonymous `user`, so all callers share documents. |
+
+The API refuses to start in `oidc` mode until `OIDC_ISSUER` and `OIDC_AUDIENCE` are set, and in `dev` mode without a long enough secret.
 
 | Setting | Default | Behaviour |
 |---|---|---|
-| `API_KEYS` | *(required)* | Comma-separated keys accepted in `X-API-Key`. Missing or wrong key → `401`. Rotate by deploying old + new key, then dropping the old one. |
-| `ALLOW_ANONYMOUS` | `false` | Lets the API start without keys. Local development only. |
-| `RATE_LIMIT_PER_MINUTE` | `30` | Token bucket per API key (per client IP when anonymous). Over the limit → `429` with `Retry-After`. `0` disables. |
+| `OIDC_ISSUER` | *(required for oidc)* | Issuer URL, e.g. `https://login.microsoftonline.com/<tenant>/v2.0`, `https://<org>.okta.com/oauth2/default`, `https://<host>/realms/<realm>`. |
+| `OIDC_AUDIENCE` | *(required for oidc)* | This API's audience (`aud`), e.g. its Entra application ID URI. Tokens issued for other apps are rejected. |
+| `OIDC_JWKS_URL` | *(discovered)* | Set to skip `/.well-known/openid-configuration` discovery. |
+| `OIDC_ALGORITHMS` | `RS256` | Accepted signing algorithms (comma-separated). |
+| `OIDC_ROLES_CLAIM` | `roles` | Claim holding role values. Dotted paths work (`realm_access.roles` for Keycloak); space-separated strings such as `scp` work too. |
+| `AUTH_ADMIN_ROLES` | `admin` | Role values that grant `admin`. |
+| `AUTH_USER_ROLES` | *(empty)* | If set, a token needs one of these (or an admin role) to be a `user`; otherwise → `403`. If empty, every valid token is a `user`. |
+| `AUTH_LEEWAY_S` | `30` | Allowed clock skew for `exp`/`nbf`. |
+
+Missing, expired or invalid tokens → `401` with `WWW-Authenticate: Bearer`; a valid token without the needed role → `403`; an unreachable identity provider → `503`.
+
+The Streamlit UI runs the engine in-process rather than calling the API, so it has no login: treat it as a single-user local demo, or put it behind an authenticating proxy such as oauth2-proxy.
+
+## Running in production
+
+The API is locked down by default (see [Authentication and roles](#authentication-and-roles)). All limits are environment variables (see `.env.example`):
+
+| Setting | Default | Behaviour |
+|---|---|---|
+| `RATE_LIMIT_PER_MINUTE` | `30` | Token bucket per user. Over the limit → `429` with `Retry-After`. `0` disables. |
 | `MAX_QUESTION_CHARS` | `2000` | Longer questions → `422` (hard cap 4096). |
 | `MAX_REQUEST_BYTES` | `16384` | JSON bodies above this → `413`, also for chunked requests. `/upload` allows `MAX_FILES_PER_UPLOAD × MAX_UPLOAD_MB` + 1 MB. |
 | `REQUEST_TIMEOUT_S` | `60` | Budget for `/chat` and `/reset`; exceeded → `504`. |
@@ -130,7 +167,7 @@ The API is locked down by default. All limits are environment variables (see `.e
 
 Unauthenticated uploads are rejected before the body is read. Endpoints are `async`; PDF parsing, embedding, ChromaDB and Groq calls run in the threadpool, so one slow request does not stall the others. A request that times out returns `504` while its worker thread finishes in the background.
 
-The rate limiter, like sessions and the answer cache, lives in process memory: run one uvicorn worker per container and scale with replicas behind a gateway that also rate-limits. Session ids are not tied to API keys, so every key holder is trusted with any session id it knows; treat keys as per-application credentials, not per-end-user ones.
+The rate limiter, like conversation history and the answer cache, lives in process memory: run one uvicorn worker per container and scale with replicas behind a gateway that also rate-limits.
 
 ## Development
 
@@ -154,7 +191,7 @@ Embeddings come from `sentence-transformers` (`EMBED_MODEL`, default `all-MiniLM
 
 **Chunking strategy**: 500 tokens with 50-token overlap. The embedding model (all-MiniLM-L6-v2) has a 256-token limit, so the first 256 tokens are used for retrieval while the full 500-token text is stored for the LLM context.
 
-**Session memory**: Last 6 messages (3 turns) included in each prompt so follow-up questions work. Stored in-memory per `session_id`.
+**Session memory**: Last 6 messages (3 turns) included in each prompt so follow-up questions work. Stored in memory per user.
 
 **Retry logic**: Groq API calls use `tenacity` with exponential backoff (2s → 4s → 8s, max 3 attempts) to handle rate limits gracefully.
 
@@ -166,7 +203,7 @@ python eval/eval.py --api-url http://localhost:8000 --pdf path/to/test.pdf \
     --questions eval/questions.json --output eval/results.csv
 ```
 
-Documents are scoped per session, so pass `--pdf` (repeatable) to upload into the eval session, or upload with `session_id=eval-session` yourself.
+Documents belong to the token's user, so run the eval as a dedicated user (`--token`, or `DOCCHAT_TOKEN`; in dev mode mint one with `python -m app.auth mint --sub eval-bot`) and pass `--pdf` (repeatable) to upload its documents first.
 
 The eval suite tests:
 - **Factual**: 8 questions answerable from the docs
@@ -207,7 +244,7 @@ Results from 50-page test PDF (each page contains RBI financial facts). The 5 "f
 # 3. Click "Create App" → "GitHub" → select your repo
 # 4. Builder: "Dockerfile" (auto-detected)
 # 5. Port: 8000
-# 6. Add env vars: GROQ_API_KEY (your key) and API_KEYS (a long random secret)
+# 6. Add env vars: GROQ_API_KEY (your key), OIDC_ISSUER and OIDC_AUDIENCE (your IdP)
 # 7. Deploy
 ```
 
@@ -227,7 +264,7 @@ The `app.yaml` and `Procfile` provide deployment hints.
 ### 3. Verify
 
 ```bash
-DOCCHAT_API_KEY=<one of API_KEYS> python eval/eval.py --api-url https://your-app.koyeb.app
+DOCCHAT_TOKEN=<access token for an eval user> python eval/eval.py --api-url https://your-app.koyeb.app
 ```
 
 ## Screenshots

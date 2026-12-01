@@ -88,12 +88,14 @@ def extract_text_from_pdf(path: str) -> list[dict]:
     return [p for p in pages if p["text"]]
 
 
-def make_chunk_id(session_id: str, filename: str, page_number: int, index: int) -> str:
-    """Chunk ids include the session so two sessions uploading the same file never collide."""
-    return f"{session_id}:{filename}_p{page_number}_c{index}"
+def make_chunk_id(owner_id: str, filename: str, page_number: int, index: int) -> str:
+    """Chunk ids include the owner so two users uploading the same file never collide."""
+    return f"{owner_id}:{filename}_p{page_number}_c{index}"
 
 
-def chunk_page(page_text: str, page_number: int, filename: str, session_id: str) -> list[dict]:
+def chunk_page(
+    page_text: str, page_number: int, filename: str, owner_id: str, owner_label: str = ""
+) -> list[dict]:
     """Split page text into overlapping chunks of ~chunk_size tokens."""
     chunks = []
     tokens = tokenizer.encode(page_text, disallowed_special=())
@@ -104,11 +106,12 @@ def chunk_page(page_text: str, page_number: int, filename: str, session_id: str)
         chunk_tokens = tokens[start:end]
         chunk_text = tokenizer.decode(chunk_tokens)
         chunks.append({
-            "chunk_id": make_chunk_id(session_id, filename, page_number, chunk_id),
+            "chunk_id": make_chunk_id(owner_id, filename, page_number, chunk_id),
             "filename": filename,
             "page_number": page_number,
             "text": chunk_text,
-            "session_id": session_id,
+            "owner": owner_id,
+            "owner_label": owner_label,
         })
         chunk_id += 1
         if end >= len(tokens):
@@ -122,11 +125,16 @@ def ingest_pdf(
     filename: str,
     collection: Collection,
     embedder,
-    session_id: str,
+    owner_id: str,
+    owner_label: str = "",
 ) -> dict:
-    """Full pipeline: extract → chunk → embed → upsert to ChromaDB."""
-    if not session_id:
-        raise ValueError("session_id is required")
+    """Full pipeline: extract → chunk → embed → upsert to ChromaDB.
+
+    Every chunk is tagged with ``owner`` (the authenticated user's opaque id), which
+    retrieval always filters on, and ``owner_label`` (a display name for admins).
+    """
+    if not owner_id:
+        raise ValueError("owner_id is required")
     start = time.perf_counter()
 
     pages = extract_text_from_pdf(path)
@@ -135,20 +143,26 @@ def ingest_pdf(
 
     all_chunks = []
     for page in pages:
-        page_chunks = chunk_page(page["text"], page["page_number"], filename, session_id)
+        page_chunks = chunk_page(page["text"], page["page_number"], filename, owner_id, owner_label)
         all_chunks.extend(page_chunks)
 
     ids = [ch["chunk_id"] for ch in all_chunks]
     texts = [ch["text"] for ch in all_chunks]
     metadatas: list[Metadata] = [
-        {"filename": ch["filename"], "page_number": ch["page_number"], "chunk_id": ch["chunk_id"], "session_id": ch["session_id"]}
+        {
+            "filename": ch["filename"],
+            "page_number": ch["page_number"],
+            "chunk_id": ch["chunk_id"],
+            "owner": ch["owner"],
+            "owner_label": ch["owner_label"],
+        }
         for ch in all_chunks
     ]
 
     embeddings = embedder.encode(texts, show_progress_bar=False).tolist()
 
     # Re-uploading a file replaces its previous chunks instead of leaving stale ones behind.
-    collection.delete(where={"$and": [{"session_id": session_id}, {"filename": filename}]})
+    collection.delete(where={"$and": [{"owner": owner_id}, {"filename": filename}]})
     collection.upsert(ids=ids, embeddings=embeddings, documents=texts, metadatas=metadatas)
 
     elapsed = time.perf_counter() - start
