@@ -1,7 +1,7 @@
-"""Per-session state: conversation history and the answer cache.
+"""Per-user state: conversation history and the answer cache, keyed by owner id.
 
 In memory by default (one process). With REDIS_URL set, both live in Redis/Valkey
-so any replica can serve any request of a session, and they survive restarts.
+so any replica can serve any request of a user, and they survive restarts.
 Redis failures never fail a request: history reads as empty, the cache misses,
 and a warning is logged at most once a minute.
 """
@@ -18,7 +18,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-HISTORY_TURNS = 12  # messages kept per session (6 question/answer pairs)
+HISTORY_TURNS = 12  # messages kept per user (6 question/answer pairs)
 
 
 @lru_cache(maxsize=4)
@@ -38,7 +38,7 @@ class _Warn:
         now = time.monotonic()
         if now - self._last > 60:
             self._last = now
-            logger.warning("Shared session state unavailable during %s (%s); degrading", what, exc)
+            logger.warning("Shared conversation state unavailable during %s (%s); degrading", what, exc)
 
 
 class MemoryHistory:
@@ -46,19 +46,19 @@ class MemoryHistory:
         self._data: dict[str, list[dict]] = {}
         self._lock = threading.Lock()
 
-    def get(self, session_id: str) -> list[dict]:
+    def get(self, owner_id: str) -> list[dict]:
         with self._lock:
-            return list(self._data.get(session_id, []))
+            return list(self._data.get(owner_id, []))
 
-    def append(self, session_id: str, messages: list[dict]) -> None:
+    def append(self, owner_id: str, messages: list[dict]) -> None:
         with self._lock:
-            turns = self._data.setdefault(session_id, [])
+            turns = self._data.setdefault(owner_id, [])
             turns.extend(messages)
-            self._data[session_id] = turns[-HISTORY_TURNS:]
+            self._data[owner_id] = turns[-HISTORY_TURNS:]
 
-    def clear(self, session_id: str) -> None:
+    def clear(self, owner_id: str) -> None:
         with self._lock:
-            self._data.pop(session_id, None)
+            self._data.pop(owner_id, None)
 
 
 class RedisHistory:
@@ -68,16 +68,16 @@ class RedisHistory:
         self._prefix = prefix
         self._warn = _Warn()
 
-    def get(self, session_id: str) -> list[dict]:
+    def get(self, owner_id: str) -> list[dict]:
         try:
-            raw = self._r.lrange(self._prefix + session_id, 0, -1)
+            raw = self._r.lrange(self._prefix + owner_id, 0, -1)
             return [json.loads(x) for x in raw]
         except Exception as exc:  # noqa: BLE001
             self._warn("history read", exc)
             return []
 
-    def append(self, session_id: str, messages: list[dict]) -> None:
-        key = self._prefix + session_id
+    def append(self, owner_id: str, messages: list[dict]) -> None:
+        key = self._prefix + owner_id
         try:
             pipe = self._r.pipeline()
             pipe.rpush(key, *[json.dumps(m) for m in messages])
@@ -87,15 +87,15 @@ class RedisHistory:
         except Exception as exc:  # noqa: BLE001
             self._warn("history write", exc)
 
-    def clear(self, session_id: str) -> None:
+    def clear(self, owner_id: str) -> None:
         try:
-            self._r.delete(self._prefix + session_id)
+            self._r.delete(self._prefix + owner_id)
         except Exception as exc:  # noqa: BLE001
             self._warn("history clear", exc)
 
 
 class RedisAnswerCache:
-    """Answers keyed by (session, question), invalidated per session by bumping a
+    """Answers keyed by (owner, question), invalidated per owner by bumping a
     generation counter, so invalidation is O(1) and old entries just expire."""
 
     def __init__(self, client, ttl_s: int, prefix: str = "docchat:cache:"):
@@ -104,10 +104,10 @@ class RedisAnswerCache:
         self._prefix = prefix
         self._warn = _Warn()
 
-    def _key(self, session_id: str, question: str) -> str:
-        gen = self._r.get(f"{self._prefix}gen:{session_id}") or b"0"
+    def _key(self, owner_id: str, question: str) -> str:
+        gen = self._r.get(f"{self._prefix}gen:{owner_id}") or b"0"
         digest = hashlib.sha256(question.encode()).hexdigest()[:32]
-        return f"{self._prefix}{session_id}:{gen.decode()}:{digest}"
+        return f"{self._prefix}{owner_id}:{gen.decode()}:{digest}"
 
     def get(self, key: tuple[str, str]) -> Any:
         from app.models import ChatResponse
@@ -125,9 +125,9 @@ class RedisAnswerCache:
         except Exception as exc:  # noqa: BLE001
             self._warn("cache write", exc)
 
-    def invalidate_session(self, session_id: str) -> None:
+    def invalidate_owner(self, owner_id: str) -> None:
         try:
-            gen_key = f"{self._prefix}gen:{session_id}"
+            gen_key = f"{self._prefix}gen:{owner_id}"
             pipe = self._r.pipeline()
             pipe.incr(gen_key)
             pipe.expire(gen_key, self._ttl)

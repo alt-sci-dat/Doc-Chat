@@ -4,8 +4,10 @@ Endpoints are ``async``; the blocking work (PDF parsing, embedding, ChromaDB and
 the Groq call) runs in the threadpool via ``run_in_threadpool`` under a
 wall-clock timeout, so it never blocks the event loop.
 
-Every endpoint except ``/health`` (without ``session_id``) needs an API key in
-the ``X-API-Key`` header, and is rate limited per key.
+Every endpoint except ``/health`` needs ``Authorization: Bearer <token>`` (see
+``app.auth``). Documents and conversation history belong to the authenticated
+user, so one user can never read, query or delete another's documents; admins
+get a separate ``/admin`` surface. Requests are rate limited per user.
 """
 
 import asyncio
@@ -14,32 +16,33 @@ import os
 import tempfile
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Security, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Path, Security, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.security import APIKeyHeader
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 import app.engine as engine
+from app.auth import ROLE_ADMIN, ROLE_USER, AuthConfigError, Authenticator, AuthError, Principal
 from app.config import settings
 from app.ingest import ingest_pdf
 from app.models import (
-    SESSION_ID_PATTERN,
+    OWNER_ID_PATTERN,
     ChatRequest,
     ChatResponse,
+    DocumentsResponse,
     ErrorResponse,
     HealthResponse,
+    MeResponse,
+    OwnerSummary,
     StatusResponse,
     UploadResponse,
 )
 from app.rag import RAGEngine
 from app.security import (
-    API_KEY_HEADER,
-    APIKeyAuth,
     BodySizeLimitMiddleware,
-    EarlyAPIKeyMiddleware,
+    EarlyAuthMiddleware,
     build_rate_limiter,
-    caller_id,
     retry_after_header,
 )
 
@@ -50,7 +53,14 @@ class ConfigError(RuntimeError):
     """Raised at startup when the API would otherwise run in an unsafe configuration."""
 
 
-auth = APIKeyAuth(settings.api_key_list)
+def _build_authenticator() -> tuple[Authenticator | None, str]:
+    try:
+        return Authenticator(settings.auth_config), ""
+    except AuthConfigError as e:
+        return None, str(e)
+
+
+authenticator, auth_config_error = _build_authenticator()
 limiter = build_rate_limiter(settings.rate_limit_per_minute, settings.redis_url)
 # How long one readiness check may take before the replica is reported not ready.
 READY_CHECK_TIMEOUT_S = 3.0
@@ -58,13 +68,12 @@ READY_CHECK_TIMEOUT_S = 3.0
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if not auth.enabled:
-        if not settings.allow_anonymous:
-            raise ConfigError(
-                "No API keys configured. Set API_KEYS (comma-separated), or set "
-                "ALLOW_ANONYMOUS=true for local development only."
-            )
-        logger.warning("ALLOW_ANONYMOUS=true: the API is open to unauthenticated callers")
+    if authenticator is None:
+        raise ConfigError(f"Unsafe auth configuration: {auth_config_error}")
+    if authenticator.mode == "none":
+        logger.warning("AUTH_MODE=none: the API is open to unauthenticated callers")
+    elif authenticator.mode == "dev":
+        logger.warning("AUTH_MODE=dev: tokens are signed with a shared dev secret")
     if settings.llm_provider == "fake":
         logger.warning("LLM_PROVIDER=fake: answers are synthetic. Use only for load tests.")
     await run_in_threadpool(engine.init)
@@ -72,7 +81,7 @@ async def lifespan(app: FastAPI):
     engine.cleanup()
 
 
-app = FastAPI(title="DocChat", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="DocChat", version="1.3.0", lifespan=lifespan)
 # install_observability(app)  # reserved for the observability module
 # Middleware added later wraps earlier ones, so CORS (added below) is outermost and
 # its headers also reach the 401/413 responses these produce.
@@ -81,7 +90,7 @@ app.add_middleware(
     max_bytes=settings.max_request_bytes,
     path_limits={"/upload": settings.max_upload_request_bytes},
 )
-app.add_middleware(EarlyAPIKeyMiddleware, auth=auth, paths=["/upload"])
+app.add_middleware(EarlyAuthMiddleware, get_authenticator=lambda: authenticator, paths=["/upload"])
 
 _origins = settings.cors_origin_list
 app.add_middleware(
@@ -94,35 +103,43 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_api_key_header = APIKeyHeader(name=API_KEY_HEADER, auto_error=False)
+_bearer = HTTPBearer(auto_error=False)
 
 
-def authenticate(api_key: str | None = Security(_api_key_header)) -> str | None:
-    """Rejects the request unless it carries a valid key (or anonymous mode is on)."""
-    if auth.enabled:
-        if not auth.check(api_key):
+async def current_principal(
+    creds: HTTPAuthorizationCredentials | None = Security(_bearer),
+) -> Principal:
+    """Authenticates the caller from their bearer token."""
+    if authenticator is None:
+        raise HTTPException(status_code=503, detail="Auth is not configured")
+    try:
+        # JWKS fetches are blocking network calls; keep them off the event loop.
+        return await run_in_threadpool(authenticator.authenticate, creds.credentials if creds else None)
+    except AuthError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail, headers=e.headers) from None
+
+
+def require_role(role: str):
+    """Dependency: the caller must hold ``role``; also charges their rate-limit bucket."""
+
+    async def dependency(principal: Principal = Depends(current_principal)) -> Principal:
+        if not principal.has_role(role):
+            err = AuthError(403, f"Requires the {role} role")
+            raise HTTPException(status_code=err.status, detail=err.detail, headers=err.headers)
+        wait = limiter.acquire(principal.id)
+        if wait > 0:
             raise HTTPException(
-                status_code=401,
-                detail="Missing or invalid API key",
-                headers={"WWW-Authenticate": API_KEY_HEADER},
+                status_code=429,
+                detail="Rate limit exceeded",
+                headers={"Retry-After": retry_after_header(wait)},
             )
-        return api_key
-    if not settings.allow_anonymous:
-        raise HTTPException(status_code=503, detail="API keys not configured")
-    return None
+        return principal
+
+    return dependency
 
 
-def authorize(request: Request, api_key: str | None = Depends(authenticate)) -> str:
-    """Authenticates, then charges one request to the caller's rate-limit bucket."""
-    ident = caller_id(api_key, request.client.host if request.client else None)
-    wait = limiter.acquire(ident)
-    if wait > 0:
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded",
-            headers={"Retry-After": retry_after_header(wait)},
-        )
-    return ident
+require_user = require_role(ROLE_USER)
+require_admin = require_role(ROLE_ADMIN)
 
 
 async def run_blocking(timeout_s: float, what: str, fn, *args):
@@ -146,31 +163,17 @@ def get_engine() -> RAGEngine:
     return rag
 
 
-SessionQuery = Query(..., pattern=SESSION_ID_PATTERN, description="Client session id")
-
-
-def _session_stats(rag: RAGEngine | None, session_id: str | None) -> tuple[list[str], int]:
-    if not rag or not session_id:
-        return [], 0
-    return rag.get_indexed_docs(session_id), rag.get_chunk_count(session_id)
+def _documents(rag: RAGEngine, owner_id: str) -> DocumentsResponse:
+    return DocumentsResponse(
+        chunks_indexed=rag.get_chunk_count(owner_id), docs_ingested=rag.get_indexed_docs(owner_id)
+    )
 
 
 @app.get("/health", response_model=HealthResponse)
-async def health(
-    session_id: str | None = Query(None, pattern=SESSION_ID_PATTERN),
-    api_key: str | None = Security(_api_key_header),
-):
-    # Plain liveness is open for load-balancer probes; per-session details
-    # (document names) need a valid key.
-    if session_id:
-        authenticate(api_key)
-    docs, count = await run_in_threadpool(_session_stats, engine.rag_engine, session_id)
+async def health():
+    """Liveness for load balancers. Unauthenticated, so it reveals no user data."""
     return HealthResponse(
-        status="ok",
-        model_ready=engine.model_ready.is_set(),
-        embed_model=settings.embed_model,
-        chunks_indexed=count,
-        docs_ingested=docs,
+        status="ok", model_ready=engine.model_ready.is_set(), embed_model=settings.embed_model
     )
 
 
@@ -212,11 +215,24 @@ async def ready() -> JSONResponse:
     )
 
 
+@app.get("/me", response_model=MeResponse)
+async def me(user: Principal = Depends(require_user)):
+    """Who the API thinks the caller is, and their roles."""
+    return MeResponse(
+        id=user.id, subject=user.subject, issuer=user.issuer, name=user.name, roles=sorted(user.roles)
+    )
+
+
+@app.get("/documents", response_model=DocumentsResponse)
+async def documents(user: Principal = Depends(require_user), rag: RAGEngine = Depends(get_engine)):
+    """The caller's own documents and chunk count."""
+    return await run_in_threadpool(_documents, rag, user.id)
+
+
 @app.post("/upload", response_model=UploadResponse, responses={422: {"model": ErrorResponse}})
 async def upload(
     files: list[UploadFile] = File(...),
-    session_id: str = SessionQuery,
-    _caller: str = Depends(authorize),
+    user: Principal = Depends(require_user),
     rag: RAGEngine = Depends(get_engine),
 ):
     if not 1 <= len(files) <= settings.max_files_per_upload:
@@ -236,10 +252,15 @@ async def upload(
     # From here _ingest_all owns the temp files and deletes them, even if this
     # request times out while it is still running.
     results = await run_blocking(
-        settings.upload_timeout_s, "processing the upload", _ingest_all, staged, session_id
+        settings.upload_timeout_s,
+        "processing the upload",
+        _ingest_all,
+        staged,
+        user.id,
+        user.name or user.subject,
     )
 
-    rag.invalidate_cache(session_id)
+    rag.invalidate_cache(user.id)
     return UploadResponse(
         filename=", ".join(r["filename"] for r in results),
         pages=sum(r["pages"] for r in results),
@@ -277,13 +298,20 @@ def _remove_files(staged: list[tuple[str, str]]) -> None:
             pass
 
 
-def _ingest_all(staged: list[tuple[str, str]], session_id: str) -> list[dict]:
+def _ingest_all(staged: list[tuple[str, str]], owner_id: str, owner_label: str) -> list[dict]:
     results = []
     try:
         for filename, tmp_path in staged:
             try:
                 results.append(
-                    ingest_pdf(tmp_path, filename, engine.collection, engine.embedder, session_id)
+                    ingest_pdf(
+                        tmp_path,
+                        filename,
+                        engine.collection,
+                        engine.embedder,
+                        owner_id,
+                        owner_label,
+                    )
                 )
             except ValueError as e:
                 raise HTTPException(status_code=422, detail=str(e)) from e
@@ -298,7 +326,7 @@ def _ingest_all(staged: list[tuple[str, str]], session_id: str) -> list[dict]:
 @app.post("/chat", response_model=ChatResponse, responses={422: {"model": ErrorResponse}})
 async def chat(
     req: ChatRequest,
-    _caller: str = Depends(authorize),
+    user: Principal = Depends(require_user),
     rag: RAGEngine = Depends(get_engine),
 ):
     if len(req.question.strip()) > settings.max_question_chars:
@@ -306,28 +334,49 @@ async def chat(
             status_code=422, detail=f"question exceeds {settings.max_question_chars} characters"
         )
     return await run_blocking(
-        settings.request_timeout_s, "generating an answer", rag.answer, req.question, req.session_id
+        settings.request_timeout_s, "generating an answer", rag.answer, req.question, user.id
     )
 
 
 @app.post("/clear", response_model=StatusResponse)
-async def clear(
-    session_id: str = SessionQuery,
-    _caller: str = Depends(authorize),
-    rag: RAGEngine = Depends(get_engine),
-):
-    rag.clear_session(session_id)
-    return StatusResponse(message=f"Conversation cleared for session {session_id}")
+async def clear(user: Principal = Depends(require_user), rag: RAGEngine = Depends(get_engine)):
+    """Forget the caller's conversation history (their documents stay indexed)."""
+    rag.clear_history(user.id)
+    return StatusResponse(message="Conversation cleared")
 
 
 @app.post("/reset", response_model=StatusResponse)
-async def reset(
-    session_id: str = SessionQuery,
-    _caller: str = Depends(authorize),
+async def reset(user: Principal = Depends(require_user), rag: RAGEngine = Depends(get_engine)):
+    """Delete the caller's documents and history. Other users are untouched."""
+    removed = await run_blocking(
+        settings.request_timeout_s, "deleting documents", rag.delete_owner_documents, user.id
+    )
+    logger.info("User %s reset their documents (%d chunks)", user.id, removed)
+    return StatusResponse(message=f"Removed {removed} chunks")
+
+
+# --- admin ----------------------------------------------------------------------
+
+OwnerPath = Path(..., pattern=OWNER_ID_PATTERN, description="Owner id from GET /admin/owners")
+
+
+@app.get("/admin/owners", response_model=list[OwnerSummary])
+async def admin_owners(
+    _admin: Principal = Depends(require_admin), rag: RAGEngine = Depends(get_engine)
+):
+    """Every user who has documents indexed, with their document names and chunk counts."""
+    return await run_blocking(settings.request_timeout_s, "listing owners", rag.list_owners)
+
+
+@app.post("/admin/owners/{owner_id}/reset", response_model=StatusResponse)
+async def admin_reset_owner(
+    owner_id: str = OwnerPath,
+    admin: Principal = Depends(require_admin),
     rag: RAGEngine = Depends(get_engine),
 ):
-    """Delete this session's documents and history. Other sessions are untouched."""
+    """Delete one user's documents and history (e.g. offboarding or a data request)."""
     removed = await run_blocking(
-        settings.request_timeout_s, "deleting documents", rag.delete_session_documents, session_id
+        settings.request_timeout_s, "deleting documents", rag.delete_owner_documents, owner_id
     )
-    return StatusResponse(message=f"Removed {removed} chunks for session {session_id}")
+    logger.warning("Admin %s deleted %d chunks owned by %s", admin.id, removed, owner_id)
+    return StatusResponse(message=f"Removed {removed} chunks for owner {owner_id}")

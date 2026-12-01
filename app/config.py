@@ -3,6 +3,8 @@ from typing import Literal
 from pydantic import Field
 from pydantic_settings import BaseSettings
 
+from app.auth import AuthConfig
+
 
 class Settings(BaseSettings):
     groq_api_key: str = ""
@@ -21,11 +23,20 @@ class Settings(BaseSettings):
     max_files_per_upload: int = 5
 
     # --- API hardening (see README "Running in production") ---
-    # Comma-separated keys accepted in the X-API-Key header. The API refuses to
-    # start without keys unless ALLOW_ANONYMOUS=true (local development only).
-    api_keys: str = ""
-    allow_anonymous: bool = False
-    # Token bucket per API key (per client IP when anonymous). 0 disables.
+    # Per-user bearer-token auth and roles (see app/auth.py and README
+    # "Authentication and roles"). The default, oidc, refuses to start until
+    # OIDC_ISSUER and OIDC_AUDIENCE are set.
+    auth_mode: str = "oidc"
+    oidc_issuer: str = ""
+    oidc_audience: str = ""
+    oidc_jwks_url: str = ""
+    oidc_algorithms: str = "RS256"
+    oidc_roles_claim: str = "roles"
+    auth_admin_roles: str = "admin"
+    auth_user_roles: str = ""
+    dev_jwt_secret: str = ""
+    auth_leeway_s: int = Field(30, ge=0)
+    # Token bucket per user. 0 disables.
     rate_limit_per_minute: int = Field(30, ge=0)
     max_question_chars: int = Field(2000, gt=0, le=4096)
     # Body limit for JSON endpoints; /upload gets max_files * max_upload_mb + 1 MB.
@@ -59,8 +70,19 @@ class Settings(BaseSettings):
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
     @property
-    def api_key_list(self) -> list[str]:
-        return [k.strip() for k in self.api_keys.split(",") if k.strip()]
+    def auth_config(self) -> AuthConfig:
+        return AuthConfig(
+            mode=self.auth_mode.strip().lower(),
+            issuer=self.oidc_issuer.strip(),
+            audience=self.oidc_audience.strip(),
+            jwks_url=self.oidc_jwks_url.strip(),
+            algorithms=_csv(self.oidc_algorithms) or ("RS256",),
+            roles_claim=self.oidc_roles_claim.strip() or "roles",
+            admin_roles=_csv(self.auth_admin_roles) or ("admin",),
+            user_roles=_csv(self.auth_user_roles),
+            dev_secret=self.dev_jwt_secret,
+            leeway_s=self.auth_leeway_s,
+        )
 
     @property
     def max_upload_request_bytes(self) -> int:
@@ -70,6 +92,10 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+
+def _csv(value: str) -> tuple[str, ...]:
+    return tuple(part.strip() for part in value.split(",") if part.strip())
 
 
 settings = Settings()

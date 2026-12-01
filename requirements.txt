@@ -11,5 +11,7 @@ tenacity==9.0.0
 streamlit==1.41.1
 requests==2.32.3
 redis==6.4.0
+PyJWT[crypto]==2.15.1
+cryptography==49.0.0
 numpy>=1.26,<3
 sentence-transformers==3.3.1

@@ -50,7 +50,7 @@ class _DownRedis:
 
 
 def test_ready_ok_with_embedded_store(client):
-    r = client.get("/ready", headers={"X-API-Key": ""})
+    r = client.get("/ready", headers={"Authorization": ""})  # unauthenticated, for probes
     assert r.status_code == 200
     assert r.json() == {"status": "ready", "checks": {"vector_store": "ok"}}
 
@@ -85,10 +85,10 @@ def test_engine_recovers_after_collection_is_recreated(client, pdf_bytes):
     # every replica without a restart, even before its next readiness probe.
     fresh = engine.chroma_client.create_collection(name, metadata={"hnsw:space": "cosine"})
     fresh.add(ids=["x"], embeddings=[[0.0] * 383 + [1.0]], documents=["d"],
-              metadatas=[{"session_id": "other", "filename": "f.pdf", "page_number": 1}])
+              metadatas=[{"owner": "other", "filename": "f.pdf", "page_number": 1}])
     assert engine.rag_engine.get_chunk_count("other") == 1
     engine.check_vector_store()
-    r = client.post("/upload", params={"session_id": "s1"},
+    r = client.post("/upload",
                     files=[("files", ("a.pdf", pdf_bytes(["The repo rate is 6.5%."]), "application/pdf"))])
     assert r.status_code == 200
 
@@ -97,7 +97,7 @@ def test_engine_recovers_after_collection_is_recreated(client, pdf_bytes):
 
 
 class _ShortANN:
-    """Wraps a collection whose approximate search misses most of a session's chunks."""
+    """Wraps a collection whose approximate search misses most of a user's chunks."""
 
     def __init__(self, inner):
         self._inner = inner
@@ -121,13 +121,13 @@ def test_retrieve_falls_back_to_exact_search_when_ann_comes_back_short(tmp_path,
     texts = ["the repo rate is 6.5 percent", "invoices go out monthly", "the repo rate rose",
              "support hours are 9 to 6", "unrelated text about cats"]
     col.add(ids=[f"c{i}" for i in range(5)], embeddings=emb.encode(texts).tolist(),
-            documents=texts, metadatas=[{"session_id": "s"}] * 5)
+            documents=texts, metadatas=[{"owner": "s"}] * 5)
     col.add(ids=["other"], embeddings=emb.encode(["the repo rate is 6.5 percent"]).tolist(),
-            documents=["the repo rate is 6.5 percent"], metadatas=[{"session_id": "x"}])
+            documents=["the repo rate is 6.5 percent"], metadatas=[{"owner": "x"}])
     rag = RAGEngine(collection=_ShortANN(col), embedder=emb)
     chunks = rag.retrieve("what is the repo rate", "s")
     assert len(chunks) == 3
-    assert {c["id"] for c in chunks} <= {f"c{i}" for i in range(5)}  # never another session
+    assert {c["id"] for c in chunks} <= {f"c{i}" for i in range(5)}  # never another user
     assert chunks[0]["document"].startswith("the repo rate")
     assert [c["distance"] for c in chunks] == sorted(c["distance"] for c in chunks)
 
@@ -139,7 +139,7 @@ def test_retrieve_with_fewer_chunks_than_k_does_not_fall_back(tmp_path, monkeypa
     emb = HashEmbedder()
     col = chromadb.PersistentClient(path=str(tmp_path)).create_collection("small-test")
     col.add(ids=["a"], embeddings=emb.encode(["only chunk"]).tolist(), documents=["only chunk"],
-            metadatas=[{"session_id": "s"}])
+            metadatas=[{"owner": "s"}])
     rag = RAGEngine(collection=col, embedder=emb)
     monkeypatch.setattr(rag, "_exact_search", lambda *a: pytest.fail("unexpected fallback"))
     assert [c["id"] for c in rag.retrieve("chunk", "s")] == ["a"]
@@ -187,7 +187,7 @@ def test_redis_state_degrades_when_redis_is_down():
     assert h.get("s") == []
     c.put(("s", "q"), ChatResponse(answer="a", citations=[]))
     assert c.get(("s", "q")) is None
-    c.invalidate_session("s")
+    c.invalidate_owner("s")
     h.clear("s")
 
 
@@ -214,7 +214,7 @@ def test_history_and_cache_are_shared_between_replicas():
     )
     a_cache.put((sid, "q1"), resp)
     assert b_cache.get((sid, "q1")) == resp
-    b_cache.invalidate_session(sid)  # e.g. a new upload handled by replica B
+    b_cache.invalidate_owner(sid)  # e.g. a new upload handled by replica B
     assert a_cache.get((sid, "q1")) is None
 
     b_hist.clear(sid)
@@ -247,7 +247,7 @@ def _seed(client, n=1100):
         ids=[f"id-{i}" for i in range(n)],
         embeddings=[[float(i % 5), 1.0, 0.5] for i in range(n)],
         documents=[f"chunk {i}" for i in range(n)],
-        metadatas=[{"session_id": f"s{i % 3}", "filename": "a.pdf", "page_number": 1} for i in range(n)],
+        metadatas=[{"owner": f"s{i % 3}", "filename": "a.pdf", "page_number": 1} for i in range(n)],
     )
 
 
@@ -258,7 +258,7 @@ def _roundtrip(src, dst, tmp_path):
     assert chroma_backup.restore(dst, str(out), replace=True) == {"docchat-test": 1100}
     col = dst.get_collection("docchat-test")
     assert col.count() == 1100
-    assert len(col.get(where={"session_id": "s1"}, include=[])["ids"]) == 367
+    assert len(col.get(where={"owner": "s1"}, include=[])["ids"]) == 367
     got = col.get(ids=["id-9"], include=["embeddings", "documents"])
     assert got["documents"] == ["chunk 9"]
     assert [round(x, 3) for x in list(got["embeddings"][0])] == [4.0, 1.0, 0.5]
