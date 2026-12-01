@@ -42,7 +42,7 @@ jobs:
 
       - name: Install dependencies (CPU torch)
         run: |
-          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+          pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
           pip install -r requirements-dev.txt
 
       - name: Lint

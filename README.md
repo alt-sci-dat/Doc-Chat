@@ -4,7 +4,7 @@ emoji: 📄
 colorFrom: blue
 colorTo: green
 sdk: streamlit
-sdk_version: "1.41.1"
+sdk_version: "1.67.0"
 app_file: app.py
 pinned: false
 ---
@@ -173,7 +173,7 @@ Unauthenticated uploads are rejected before the body is read. Endpoints are `asy
 ## Development
 
 ```bash
-pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1   # optional: CPU-only torch
+pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0   # optional: CPU-only torch
 pip install -r requirements-dev.txt
 ruff check .
 mypy                    # type-check app/ (config in mypy.ini)

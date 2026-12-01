@@ -13,7 +13,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # CPU-only torch keeps the image ~1.5 GB smaller than the default CUDA build.
-RUN pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1
+RUN pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
 
 COPY requirements.txt .
 RUN pip install -r requirements.txt
