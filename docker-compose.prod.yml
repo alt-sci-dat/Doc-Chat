@@ -2,7 +2,7 @@
 # sharing one Chroma server (documents) and one Valkey (rate limits, conversation
 # history, answer cache). All free and open source. See docs/DEPLOYMENT.md.
 #
-#   cp .env.example .env            # set API_KEYS and GROQ_API_KEY
+#   cp .env.example .env            # set OIDC_ISSUER, OIDC_AUDIENCE and GROQ_API_KEY
 #   docker compose -f docker-compose.prod.yml up -d --build --wait
 #   curl -fsS localhost:8080/ready
 #
@@ -91,18 +91,25 @@ services:
     restart: unless-stopped
 
   ui:
-    <<: *app
+    # Sign-in-gated API client (ui/streamlit_app.py): it reaches the API only
+    # through nginx with the user's token, and has no route to Chroma or Valkey.
+    image: ${IMAGE:-docchat:latest}
     profiles: [ui]
     command: ["streamlit", "run", "app.py", "--server.port", "8501", "--server.address", "0.0.0.0"]
     environment:
-      <<: *app-env
+      DOCCHAT_API_URL: http://proxy:8080
       HOME: /tmp
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     ports:
-      - "${UI_PORT:-8501}:8501"
+      # Loopback only: put TLS in front before exposing it.
+      - "127.0.0.1:${UI_PORT:-8501}:8501"
     depends_on:
-      chroma: {condition: service_healthy}
-      valkey: {condition: service_healthy}
+      proxy: {condition: service_started}
     restart: unless-stopped
+    networks: [frontend]
 
   proxy:
     image: nginxinc/nginx-unprivileged:1.28-alpine
@@ -113,7 +120,7 @@ services:
     depends_on:
       api: {condition: service_healthy}
     restart: unless-stopped
-    networks: [backend]
+    networks: [backend, frontend]
 
   backup:
     # One-shot: deploy/backup.sh and deploy/restore.sh run it with a folder mounted.
@@ -129,3 +136,5 @@ volumes:
 
 networks:
   backend:
+  # The UI's network: it reaches nginx and nothing else.
+  frontend:

@@ -274,3 +274,33 @@ def test_principal_id_is_stable_and_scoped_by_issuer():
     assert a.id == Principal(subject="alice", issuer="https://idp-a").id
     assert a.id != Principal(subject="alice", issuer="https://idp-b").id
     assert a.id.startswith("u_") and len(a.id) == 34 and a.id[2:].isalnum()
+
+
+def _load_locustfile():
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+
+    stub = types.SimpleNamespace(
+        HttpUser=object, between=lambda *a: None, task=lambda *a: (lambda f: f)
+    )
+    sys.modules.setdefault("locust", stub)
+    path = Path(__file__).resolve().parents[1] / "loadtest" / "locustfile.py"
+    spec = importlib.util.spec_from_file_location("docchat_locustfile", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_loadtest_dev_tokens_are_accepted_by_the_api():
+    """The load test signs its own dev tokens with the stdlib; they must verify here."""
+    from app.auth import AuthConfig, Authenticator
+
+    secret = "s" * 40
+    lf = _load_locustfile()
+    principal = Authenticator(AuthConfig(mode="dev", dev_secret=secret)).authenticate(
+        lf.dev_token("loadtest-1", secret)
+    )
+    assert principal.subject == "loadtest-1"
+    assert principal.has_role("user")

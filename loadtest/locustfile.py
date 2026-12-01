@@ -1,22 +1,51 @@
-"""Load test for DocChat: each simulated user uploads a small PDF into its own
-session, then asks questions about it.
+"""Load test for DocChat: each simulated user signs in as its own user, uploads
+a small PDF, then asks questions about it.
 
     locust -f loadtest/locustfile.py --host http://localhost:8080 \
         --headless -u 40 -r 4 -t 3m --csv results/docchat
 
-Set LOADTEST_API_KEY to a key from API_KEYS. Run the target with LLM_PROVIDER=fake,
+Auth: against a target in AUTH_MODE=dev, set LOADTEST_DEV_JWT_SECRET to its
+DEV_JWT_SECRET and every simulated user gets its own HS256 token (signed here
+with the stdlib, so the stock image needs no extra packages). Otherwise set
+LOADTEST_TOKEN to one bearer token, shared by all simulated users.
+Run the target with LLM_PROVIDER=fake,
 FAKE_LLM_LATENCY_S set to your provider's typical latency and LLM_MIN_INTERVAL_S=0,
 to measure the service itself without spending Groq quota (docs/LOAD_TEST.md).
 The PDF is generated in plain Python, so the stock locustio/locust image runs it.
 """
 
+import base64
+import hashlib
+import hmac
+import json
 import os
 import random
+import time
 import uuid
 
 from locust import HttpUser, between, task
 
-API_KEY = os.getenv("LOADTEST_API_KEY", "loadtest-key")
+DEV_JWT_SECRET = os.getenv("LOADTEST_DEV_JWT_SECRET", "")
+TOKEN = os.getenv("LOADTEST_TOKEN", "")
+# Must match app.auth.DEV_ISSUER / DEV_AUDIENCE.
+DEV_ISSUER = "urn:dev-auth"
+DEV_AUDIENCE = "dev-api"
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def dev_token(subject: str, secret: str, ttl_s: int = 3600) -> str:
+    """An HS256 token accepted by the API in AUTH_MODE=dev."""
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT"}
+    claims = {"iss": DEV_ISSUER, "aud": DEV_AUDIENCE, "sub": subject,
+              "iat": now, "nbf": now, "exp": now + ttl_s}
+    signing_input = (_b64(json.dumps(header, separators=(",", ":")).encode()) + "."
+                     + _b64(json.dumps(claims, separators=(",", ":")).encode()))
+    sig = hmac.new(secret.encode(), signing_input.encode(), hashlib.sha256).digest()
+    return signing_input + "." + _b64(sig)
 
 FACTS = [
     "The repo rate is 6.50 percent and was last changed in February.",
@@ -88,22 +117,22 @@ class DocChatUser(HttpUser):
     wait_time = between(1, 3)
 
     def on_start(self):
-        self.client.headers.update({"X-API-Key": API_KEY})
-        self.session_id = uuid.uuid4().hex
+        token = dev_token(f"loadtest-{uuid.uuid4().hex}", DEV_JWT_SECRET) if DEV_JWT_SECRET else TOKEN
+        self.client.headers.update({"Authorization": f"Bearer {token}"})
         self.client.post(
-            "/upload", params={"session_id": self.session_id},
+            "/upload",
             files=[("files", ("handbook.pdf", PDF, "application/pdf"))],
             name="POST /upload",
         )
 
     def on_stop(self):
-        self.client.post("/reset", params={"session_id": self.session_id}, name="POST /reset")
+        self.client.post("/reset", name="POST /reset")
 
     @task(10)
     def chat(self):
         # Mostly new questions; repeats exercise the shared answer cache.
         with self.client.post(
-            "/chat", json={"question": random.choice(QUESTIONS), "session_id": self.session_id},
+            "/chat", json={"question": random.choice(QUESTIONS)},
             name="POST /chat", catch_response=True,
         ) as r:
             if r.status_code == 200 and not r.json().get("citations"):

@@ -11,6 +11,7 @@ configMapGenerator:
   - name: api-config
     behavior: merge
     literals:
+      - AUTH_MODE=dev
       - LLM_PROVIDER=fake
       - FAKE_LLM_LATENCY_S=0.2
       - LLM_MIN_INTERVAL_S=0

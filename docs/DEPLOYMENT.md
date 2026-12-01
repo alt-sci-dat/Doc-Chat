@@ -27,7 +27,7 @@ provisions paid cloud resources.
 
 | Concern | How it is handled |
 |---|---|
-| Shared document storage | `CHROMA_HOST` points every replica (and the Streamlit UI) at one Chroma server on a persistent volume, so a PDF uploaded through one replica is searchable from all of them. Without it, each process has its own embedded store at `CHROMA_PATH`. |
+| Shared document storage | `CHROMA_HOST` points every replica at one Chroma server on a persistent volume, so a PDF uploaded through one replica is searchable from all of them. Without it, each process has its own embedded store at `CHROMA_PATH`. |
 | Session state across replicas | `REDIS_URL`: conversation history and the answer cache live in Valkey (TTL `SESSION_TTL_S`, default 24 h), so consecutive requests of one session can land on different replicas. Cache invalidation after an upload is a per-session generation counter. |
 | Rate limits across replicas | One token bucket per API key in Valkey, updated atomically by a Lua script using the server clock. If Valkey is down the API keeps serving: per-replica limits, no history, no cache, and `/ready` reports `"redis": "degraded"` (the replica stays in rotation). |
 | Health | `/health`: process is up (liveness, no dependencies). `/ready`: engine loaded and the Chroma collection reachable, otherwise `503` with the failing check named. |
@@ -49,16 +49,19 @@ restart or redeploy. Use one of the options below when documents must persist.
 Good for a single VM or a spare machine (any free-tier VM with 4 GB RAM or more works).
 
 ```bash
-cp .env.example .env     # set API_KEYS and GROQ_API_KEY
+cp .env.example .env     # set OIDC_ISSUER, OIDC_AUDIENCE and GROQ_API_KEY
 docker compose -f docker-compose.prod.yml up -d --build --wait
 curl -fsS localhost:8080/ready
-curl -fsS -X POST "localhost:8080/upload?session_id=demo" -H "X-API-Key: <key>" -F "files=@paper.pdf"
-curl -fsS -X POST localhost:8080/chat -H "X-API-Key: <key>" -H "Content-Type: application/json" \
-  -d '{"question":"What is the main finding?","session_id":"demo"}'
+TOKEN=<access token from your identity provider>
+curl -fsS -X POST localhost:8080/upload -H "Authorization: Bearer $TOKEN" -F "files=@paper.pdf"
+curl -fsS -X POST localhost:8080/chat -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"question":"What is the main finding?"}'
 ```
 
 * The Streamlit UI: `docker compose -f docker-compose.prod.yml --profile ui up -d`
-  (port `UI_PORT`, default 8501). It shares Chroma and Valkey with the API.
+  (port `UI_PORT`, default 8501, bound to 127.0.0.1). It is a sign-in-gated
+  client of the API through nginx and has no network route to Chroma or Valkey.
+  Put TLS in front of it before exposing it beyond the host.
 
 * Scale: `API_REPLICAS=4 docker compose -f docker-compose.prod.yml up -d --wait`.
   nginx re-resolves the replicas every 5 s and retries a request on another
@@ -101,8 +104,8 @@ and the nightly backup CronJob.
 
 Edit the Ingress host, `CORS_ORIGINS` and the image in `kustomization.yaml`
 before applying. The Streamlit UI is not part of the manifests; host it
-separately (it talks to the API) or add a Deployment running
-`streamlit run app.py` with the same config.
+separately with `DOCCHAT_API_URL` set to the API's URL (it is an API client
+behind sign-in and needs no other config).
 On k3s, change `ingressClassName` to `traefik`.
 
 ## Backups and restore

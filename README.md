@@ -53,10 +53,10 @@ source .venv/bin/activate
 uvicorn app.main:app --reload    # API on :8000
 ```
 
-In another terminal:
+In another terminal (the UI calls the API at `DOCCHAT_API_URL`, default `http://127.0.0.1:8000`):
 ```bash
-cd docchat/ui
-streamlit run streamlit_app.py   # UI on :8501
+python -m app.auth mint --sub alice     # AUTH_MODE=dev: prints a token to sign in with
+streamlit run app.py --server.port 8501  # UI on :8501
 ```
 
 ### Or with Docker
@@ -66,7 +66,7 @@ cp .env.example .env   # set GROQ_API_KEY, and OIDC_* (or AUTH_MODE=dev + DEV_JW
 docker-compose up --build
 ```
 
-Open **http://localhost:8501** → upload a PDF → start chatting.
+Open **http://localhost:8501** → sign in with an access token → upload a PDF → start chatting.
 
 ## Project Structure
 
@@ -150,7 +150,7 @@ The API refuses to start in `oidc` mode until `OIDC_ISSUER` and `OIDC_AUDIENCE` 
 
 Missing, expired or invalid tokens → `401` with `WWW-Authenticate: Bearer`; a valid token without the needed role → `403`; an unreachable identity provider → `503`.
 
-The Streamlit UI runs the engine in-process rather than calling the API, so it has no login: treat it as a single-user local demo, or put it behind an authenticating proxy such as oauth2-proxy.
+The Streamlit UI is a client of the API behind sign-in: the user pastes an access token from the identity provider (or, in dev mode, one from `python -m app.auth mint`), the UI checks it with `GET /me`, then sends it on every call. The UI has no vector store or Redis connection of its own, so the API's per-user isolation, rate limits and upload checks apply to it unchanged, and a rejected or expired token signs the user out. Run without `DOCCHAT_API_URL`, `app.py` starts the API in-process on `127.0.0.1:8000` so a single container (such as a Space) still works.
 
 ## Running in production
 
@@ -259,7 +259,7 @@ The `app.yaml` and `Procfile` provide deployment hints.
 # 2. Name: docchat-ui
 # 3. SDK: Streamlit
 # 4. Connect GitHub repo (root or ui/ subfolder)
-# 5. Add secret: API_URL = https://your-app.koyeb.app
+# 5. Add variable: DOCCHAT_API_URL = https://your-app.koyeb.app
 # 6. Deploy
 ```
 

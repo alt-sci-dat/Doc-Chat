@@ -15,9 +15,12 @@ Actions tab ("Run workflow": users, duration, simulated LLM latency).
 Locally:
 
 ```bash
-printf 'API_KEYS=loadtest-key\nGROQ_API_KEY=unused\nLLM_PROVIDER=fake\nFAKE_LLM_LATENCY_S=1.0\nLLM_MIN_INTERVAL_S=0\nRATE_LIMIT_PER_MINUTE=1000000\n' > .env
+secret=$(openssl rand -hex 32)
+printf 'AUTH_MODE=dev\nDEV_JWT_SECRET=%s\nGROQ_API_KEY=unused\nLLM_PROVIDER=fake\nFAKE_LLM_LATENCY_S=1.0\nLLM_MIN_INTERVAL_S=0\nRATE_LIMIT_PER_MINUTE=1000000\n' "$secret" > .env
 API_REPLICAS=3 docker compose -f docker-compose.prod.yml up -d --build --wait
-docker run --rm --network docchat_backend -v "$PWD/loadtest:/mnt/locust:ro" locustio/locust:2.37.0 \
+# Each simulated user signs its own dev token with the same secret, so each is a separate user.
+docker run --rm --network docchat_backend -e LOADTEST_DEV_JWT_SECRET="$secret" \
+  -v "$PWD/loadtest:/mnt/locust:ro" locustio/locust:2.37.0 \
   -f /mnt/locust/locustfile.py --host http://proxy:8080 --headless -u 60 -r 10 -t 2m
 ```
 

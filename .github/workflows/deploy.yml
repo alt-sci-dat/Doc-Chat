@@ -83,8 +83,13 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Configure
         run: |
+          # Dev-mode auth with a per-run secret: CI mints its own short-lived tokens.
+          secret=$(openssl rand -hex 32)
+          echo "::add-mask::$secret"
+          echo "DEV_JWT_SECRET=$secret" >> "$GITHUB_ENV"
           cat > .env <<EOF
-          API_KEYS=loadtest-key
+          AUTH_MODE=dev
+          DEV_JWT_SECRET=$secret
           GROQ_API_KEY=unused-with-fake-llm
           LLM_PROVIDER=fake
           LLM_MIN_INTERVAL_S=0
@@ -101,26 +106,34 @@ jobs:
           lf = importlib.util.module_from_spec(spec); spec.loader.exec_module(lf)
           open("results/handbook.pdf", "wb").write(lf.PDF)
           PY
+      - name: Mint test tokens
+        run: |
+          mint() { docker run --rm --env-file .env docchat:latest python -m app.auth mint --sub "$1"; }
+          for v in TOKEN:ci-user RL_TOKEN:ci-ratelimit; do
+            t=$(mint "${v#*:}"); echo "::add-mask::$t"; echo "${v%%:*}=$t" >> "$GITHUB_ENV"
+          done
       - name: Start stack (2 API replicas)
         run: docker compose -f docker-compose.prod.yml up -d --wait --wait-timeout 300
       - name: Smoke test through the load balancer (upload on one replica, chat on any)
         run: |
           curl -fsS localhost:8080/ready | tee /dev/stderr | grep -q '"status":"ready"'
           code=$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/chat \
-            -H 'Content-Type: application/json' -d '{"question":"hi","session_id":"ci"}')
+            -H 'Content-Type: application/json' -d '{"question":"hi"}')
           test "$code" = 401
-          curl -fsS -X POST "localhost:8080/upload?session_id=ci" -H 'X-API-Key: loadtest-key' \
+          curl -fsS -X POST localhost:8080/upload -H "Authorization: Bearer $TOKEN" \
             -F "files=@results/handbook.pdf;type=application/pdf" | tee /dev/stderr
           for i in 1 2 3 4; do
-            curl -fsS -X POST localhost:8080/chat -H 'X-API-Key: loadtest-key' \
-              -H 'Content-Type: application/json' -d '{"question":"What is the repo rate?","session_id":"ci"}' \
+            curl -fsS -X POST localhost:8080/chat -H "Authorization: Bearer $TOKEN" \
+              -H 'Content-Type: application/json' -d '{"question":"What is the repo rate?"}' \
               | tee /dev/stderr | grep -q '"filename":"handbook.pdf"'
           done
-          # History written by whichever replica answered is visible in Valkey.
-          test "$(docker compose -f docker-compose.prod.yml exec -T valkey valkey-cli LLEN docchat:hist:ci)" -ge 2
+          # History written by whichever replica answered is in Valkey, under the user's owner id.
+          owner=$(curl -fsS localhost:8080/me -H "Authorization: Bearer $TOKEN" \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')
+          test "$(docker compose -f docker-compose.prod.yml exec -T valkey valkey-cli LLEN "docchat:hist:$owner")" -ge 2
       - name: Shared rate limit across replicas
         run: |
-          # Same key, 5/min budget shared by both replicas: the 6th request is limited.
+          # Same user, 5/min budget shared by both replicas: the 6th request is limited.
           docker compose -f docker-compose.prod.yml exec -T valkey valkey-cli --scan --pattern 'docchat:ratelimit:*' \
             | xargs -r docker compose -f docker-compose.prod.yml exec -T valkey valkey-cli DEL
           sed -i 's/^RATE_LIMIT_PER_MINUTE=.*/RATE_LIMIT_PER_MINUTE=5/' .env
@@ -128,7 +141,7 @@ jobs:
           codes=""
           for i in 1 2 3 4 5 6 7 8; do
             codes="$codes $(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8080/chat \
-              -H 'X-API-Key: loadtest-key' -H 'Content-Type: application/json' -d '{"question":"q","session_id":"rl"}')"
+              -H "Authorization: Bearer $RL_TOKEN" -H 'Content-Type: application/json' -d '{"question":"q"}')"
           done
           echo "status codes:$codes"
           test "$(echo $codes | tr ' ' '\n' | grep -c 200)" = 5
@@ -139,8 +152,8 @@ jobs:
           victim=$(docker compose -f docker-compose.prod.yml ps -q api | head -1)
           docker stop "$victim"
           for i in $(seq 1 10); do
-            curl -fsS -X POST localhost:8080/chat -H 'X-API-Key: loadtest-key' \
-              -H 'Content-Type: application/json' -d '{"question":"When is support available?","session_id":"ci"}' >/dev/null
+            curl -fsS -X POST localhost:8080/chat -H "Authorization: Bearer $TOKEN" \
+              -H 'Content-Type: application/json' -d '{"question":"When is support available?"}' >/dev/null
           done
           docker start "$victim"
           docker compose -f docker-compose.prod.yml up -d --wait --no-deps api
@@ -161,8 +174,8 @@ jobs:
             curl -fsS localhost:8080/ready | grep -q '"status":"ready"' && break; sleep 2
           done
           curl -fsS localhost:8080/ready | grep -q '"status":"ready"'
-          curl -fsS -X POST localhost:8080/chat -H 'X-API-Key: loadtest-key' \
-            -H 'Content-Type: application/json' -d '{"question":"How long do access tokens last?","session_id":"ci"}' \
+          curl -fsS -X POST localhost:8080/chat -H "Authorization: Bearer $TOKEN" \
+            -H 'Content-Type: application/json' -d '{"question":"How long do access tokens last?"}' \
             | grep -q '"filename":"handbook.pdf"'
           echo "restored from $file" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Load test - 1 replica, then 3 replicas
@@ -175,7 +188,7 @@ jobs:
             ( while true; do docker stats --no-stream --format '{{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}}'; sleep 15; done ) \
               > "results/replicas-$1-docker-stats.txt" 2>&1 &
             stats_pid=$!
-            docker run --rm --network "$net" -e LOADTEST_API_KEY=loadtest-key \
+            docker run --rm --network "$net" -e LOADTEST_DEV_JWT_SECRET="$DEV_JWT_SECRET" \
               -v "$PWD/loadtest:/mnt/locust:ro" -v "$PWD/results:/results" \
               locustio/locust:2.37.0 -f /mnt/locust/locustfile.py --host http://proxy:8080 \
               --headless -u "$USERS" -r 10 -t "$DURATION" --only-summary \
@@ -233,7 +246,12 @@ jobs:
         run: kind load docker-image docchat:ci --name ci
       - name: Apply manifests
         run: |
-          printf 'API_KEYS=ci-key\nGROQ_API_KEY=unused-with-fake-llm\n' > deploy/k8s/base/secrets.env
+          secret=$(openssl rand -hex 32)
+          echo "::add-mask::$secret"
+          printf 'DEV_JWT_SECRET=%s\nGROQ_API_KEY=unused-with-fake-llm\n' "$secret" > deploy/k8s/base/secrets.env
+          token=$(docker run --rm -e AUTH_MODE=dev -e DEV_JWT_SECRET="$secret" docchat:ci \
+            python -m app.auth mint --sub k8s-ci)
+          echo "::add-mask::$token"; echo "TOKEN=$token" >> "$GITHUB_ENV"
           kubectl apply -k deploy/k8s/overlays/ci
       - name: Wait for Chroma, Valkey and the API rollout
         run: |
@@ -255,10 +273,10 @@ jobs:
           lf = importlib.util.module_from_spec(spec); spec.loader.exec_module(lf)
           open("/tmp/handbook.pdf", "wb").write(lf.PDF)
           PY
-          curl -fsS -X POST "localhost:8080/upload?session_id=k8s" -H 'X-API-Key: ci-key' \
+          curl -fsS -X POST localhost:8080/upload -H "Authorization: Bearer $TOKEN" \
             -F "files=@/tmp/handbook.pdf;type=application/pdf"
-          curl -fsS -X POST localhost:8080/chat -H 'X-API-Key: ci-key' \
-            -H 'Content-Type: application/json' -d '{"question":"What is the repo rate?","session_id":"k8s"}' \
+          curl -fsS -X POST localhost:8080/chat -H "Authorization: Bearer $TOKEN" \
+            -H 'Content-Type: application/json' -d '{"question":"What is the repo rate?"}' \
             | tee /dev/stderr | grep -q '"filename":"handbook.pdf"'
       - name: Readiness follows Chroma (pods leave and rejoin rotation)
         run: |
