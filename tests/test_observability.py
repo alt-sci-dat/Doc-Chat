@@ -2,7 +2,6 @@
 
 import json
 import logging
-import uuid
 from types import SimpleNamespace
 
 from prometheus_client import REGISTRY
@@ -49,14 +48,13 @@ def test_metrics_endpoint_counts_requests_by_route_template(client):
 
 
 def test_cache_and_ingest_metrics(client, pdf_bytes, llm_calls):
-    s = uuid.uuid4().hex
     pages_before = _sample("rag_ingested_pages_total")
-    client.post("/upload", params={"session_id": s}, files=[("files", ("r.pdf", pdf_bytes([RBI]), "application/pdf"))])
+    client.post("/upload", files=[("files", ("r.pdf", pdf_bytes([RBI]), "application/pdf"))])
     assert _sample("rag_ingested_pages_total") == pages_before + 1
 
     hits_before = _sample("rag_cache_lookups_total", result="hit")
     for _ in range(2):
-        client.post("/chat", json={"question": "What is the repo rate?", "session_id": s})
+        client.post("/chat", json={"question": "What is the repo rate?"})
     assert _sample("rag_cache_lookups_total", result="hit") == hits_before + 1
 
 
@@ -139,3 +137,11 @@ def test_access_log_reports_route_and_status(client, caplog):
     record = next(r for r in caplog.records if r.name == "app.access")
     assert record.http_route == "/health"
     assert record.http_status == 200
+
+
+def test_rejected_requests_are_counted(client):
+    """Observability wraps the auth guard, so 401s show up in the request metrics."""
+    before = _sample("http_requests_total", method="POST", route="/chat", status="401")
+    bad = {"Authorization": "Bearer not-a-token"}
+    assert client.post("/chat", json={"question": "q"}, headers=bad).status_code == 401
+    assert _sample("http_requests_total", method="POST", route="/chat", status="401") == before + 1

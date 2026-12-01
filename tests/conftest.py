@@ -1,7 +1,8 @@
 """Shared fixtures.
 
 Tests run against the real FastAPI app, a real on-disk ChromaDB in a temp dir,
-and the offline hash embedder. Only the Groq call is stubbed.
+and the offline hash embedder. Only the Groq call is stubbed. Auth runs in dev
+mode with real signed tokens.
 """
 
 import os
@@ -12,6 +13,9 @@ _CHROMA_DIR = tempfile.mkdtemp(prefix="docchat-test-chroma-")
 os.environ["CHROMA_PATH"] = _CHROMA_DIR
 os.environ["EMBED_MODEL"] = "hash"
 os.environ["GROQ_API_KEY"] = "test-key"
+os.environ["AUTH_MODE"] = "dev"
+os.environ["DEV_JWT_SECRET"] = "test-only-dev-secret-0123456789abcdef"
+os.environ["RATE_LIMIT_PER_MINUTE"] = "0"  # rate limiting has its own tests
 
 import fitz  # noqa: E402
 import pytest  # noqa: E402
@@ -19,6 +23,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 import app.engine as engine  # noqa: E402
 from app.main import app  # noqa: E402
+from tests.auth_helpers import token_headers  # noqa: E402
 
 
 def make_pdf(pages: list[str]) -> bytes:
@@ -54,9 +59,16 @@ def llm_calls(monkeypatch):
 
 @pytest.fixture
 def client(llm_calls):
-    with TestClient(app) as c:
+    """A client authenticated as the user "alice" (pass headers= to act as someone else)."""
+    with TestClient(app, headers=token_headers("alice")) as c:
         yield c
         # Each test starts from an empty store.
         ids = engine.collection.get(include=[])["ids"]
         if ids:
             engine.collection.delete(ids=ids)
+
+
+@pytest.fixture
+def as_user():
+    """Returns ``token_headers``: ``as_user("bob", ["admin"])`` -> Authorization header."""
+    return token_headers

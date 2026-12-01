@@ -11,9 +11,11 @@ import hashlib
 import logging
 import re
 import threading
+import time
 
+import chromadb
 import numpy as np
-from chromadb import PersistentClient
+from chromadb.config import Settings as ChromaSettings
 
 from app.config import settings
 from app.rag import RAGEngine
@@ -25,6 +27,8 @@ embedder = None
 rag_engine: RAGEngine | None = None
 chroma_client = None
 model_ready = threading.Event()
+# How long startup waits for a shared Chroma server before giving up.
+CHROMA_STARTUP_WAIT_S = 120.0
 
 _init_lock = threading.Lock()
 
@@ -85,17 +89,95 @@ def collection_name_for(model_name: str) -> str:
     return f"docchat-{slug}"[:63]
 
 
+def make_chroma_client():
+    """HTTP client for a shared Chroma server when CHROMA_HOST is set, else the
+    embedded on-disk store at CHROMA_PATH (usable by one process only)."""
+    chroma_settings = ChromaSettings(anonymized_telemetry=False)
+    if settings.chroma_host:
+        headers = None
+        if settings.chroma_auth_token:
+            headers = {"Authorization": f"Bearer {settings.chroma_auth_token}"}
+        return chromadb.HttpClient(
+            host=settings.chroma_host,
+            port=settings.chroma_port,
+            ssl=settings.chroma_ssl,
+            headers=headers,
+            settings=chroma_settings,
+        )
+    return chromadb.PersistentClient(path=settings.chroma_path, settings=chroma_settings)
+
+
+class SelfHealingCollection:
+    """A Chroma collection handle that survives the collection being re-created.
+
+    Restoring a backup with --replace (or re-creating the collection by hand) gives it
+    a new id, and Chroma rejects calls made with the old one. Every method call that
+    fails is retried once against the collection looked up again by name; if the
+    collection really is gone, the second error propagates.
+    """
+
+    def __init__(self, client, name: str, metadata: dict | None = None):
+        self._client = client
+        self._name = name
+        self._metadata = metadata
+        self._inner = client.get_or_create_collection(name=name, metadata=metadata)
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def refresh(self) -> None:
+        self._inner = self._client.get_collection(self._name)
+
+    def __getattr__(self, attr):
+        target = getattr(self._inner, attr)
+        if not callable(target):
+            return target
+
+        def call(*args, **kwargs):
+            try:
+                return getattr(self._inner, attr)(*args, **kwargs)
+            except Exception:  # noqa: BLE001
+                try:
+                    self.refresh()
+                except Exception:  # noqa: BLE001
+                    pass  # not re-created (yet): retry below raises the real error
+                return getattr(self._inner, attr)(*args, **kwargs)
+
+        return call
+
+
+def check_vector_store() -> None:
+    """Readiness: the Chroma server answers and our collection exists."""
+    if chroma_client is None or collection is None:
+        raise RuntimeError("engine not initialised")
+    collection.count()
+
+
 def init() -> None:
     global collection, chroma_client, embedder, rag_engine
     with _init_lock:
         if model_ready.is_set():
             return
         embedder = build_embedder(settings.embed_model)
-        chroma_client = PersistentClient(path=settings.chroma_path)
-        collection = chroma_client.get_or_create_collection(
-            name=collection_name_for(settings.embed_model),
-            metadata={"hnsw:space": "cosine", "embed_model": settings.embed_model},
-        )
+        # A shared Chroma server may still be starting (all pods start together on a
+        # fresh deploy): wait for it rather than crash-looping.
+        deadline = time.monotonic() + CHROMA_STARTUP_WAIT_S
+        while True:
+            try:
+                chroma_client = make_chroma_client()
+                collection = SelfHealingCollection(
+                    chroma_client,
+                    collection_name_for(settings.embed_model),
+                    metadata={"hnsw:space": "cosine", "embed_model": settings.embed_model},
+                )
+                break
+            except Exception as exc:  # noqa: BLE001
+                if not settings.chroma_host or time.monotonic() > deadline:
+                    raise
+                logger.warning("Chroma at %s not reachable yet (%s); retrying",
+                               settings.chroma_host, exc)
+                time.sleep(3)
         rag_engine = RAGEngine(collection, embedder)
         model_ready.set()
         logger.info("DocChat engine ready (embed_model=%s)", settings.embed_model)

@@ -10,3 +10,8 @@ eval/results.csv
 .coverage
 coverage.xml
 .mypy_cache/
+
+# Production deployment
+deploy/k8s/base/secrets.env
+backups/
+results/
