@@ -1,4 +1,4 @@
-fastapi==0.115.6
+fastapi==0.165.0
 uvicorn[standard]==0.34.0
 pydantic==2.10.4
 pydantic-settings==2.7.1
@@ -8,11 +8,14 @@ PyMuPDF==1.25.3
 groq==0.18.0
 tiktoken==0.9.0
 tenacity==9.0.0
-streamlit==1.41.1
+streamlit==1.67.0
 requests==2.33.0
 numpy>=1.26,<3
-sentence-transformers==3.3.1
+sentence-transformers==5.7.0
 prometheus-client==0.26.0
 opentelemetry-api==1.45.2
 opentelemetry-sdk==1.45.2
 opentelemetry-exporter-otlp-proto-http==1.45.2
+# Security floors for transitive dependencies (see .pip-audit-baseline).
+pillow==13.0.0
+transformers==5.24.1

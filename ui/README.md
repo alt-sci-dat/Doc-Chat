@@ -4,7 +4,7 @@ emoji: 📄
 colorFrom: green
 colorTo: blue
 sdk: streamlit
-sdk_version: 1.41.1
+sdk_version: 1.67.0
 app_file: streamlit_app.py
 pinned: false
 ---
