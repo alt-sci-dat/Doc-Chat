@@ -6,12 +6,13 @@ from collections import OrderedDict
 from typing import Any
 
 import numpy as np
-from chromadb import Collection
 from groq import Groq
+from opentelemetry import trace
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.config import settings
 from app.models import ChatResponse, Citation
+from app.observability import METRICS, record_llm_usage
 
 SYSTEM_PROMPT = (
     "You are DocChat, a precise document assistant. "
@@ -24,6 +25,7 @@ SYSTEM_PROMPT = (
 
 
 logger = logging.getLogger(__name__)
+tracer = trace.get_tracer(__name__)
 
 NO_DOCS_MESSAGE = "No documents have been uploaded yet. Please upload a PDF first."
 EMPTY_QUESTION_MESSAGE = "Please enter a question."
@@ -131,7 +133,8 @@ def parse_citations(answer: str, chunks: list[dict]) -> tuple[str, list[Citation
 
 
 class RAGEngine:
-    def __init__(self, collection: Collection, embedder: Any):
+    def __init__(self, collection: Any, embedder: Any):
+        # A chromadb Collection, or engine.SelfHealingCollection wrapping one.
         self.collection = collection
         self.embedder = embedder
         # Retries are handled by tenacity in _call_llm, so the SDK's own are off.
@@ -158,32 +161,40 @@ class RAGEngine:
         """
         if not owner_id:
             raise ValueError("owner_id is required")
-        query_emb = self.embedder.encode(query).tolist()
-        where = {"owner": owner_id}
-        results = self.collection.query(
-            query_embeddings=[query_emb],
-            n_results=settings.top_k,
-            where=where,
-        )
-        chunks = []
-        for i in range(len(results["ids"][0])):
-            chunks.append({
-                "id": results["ids"][0][i],
-                "metadata": results["metadatas"][0][i],
-                "document": results["documents"][0][i],
-                "distance": results["distances"][0][i] if results.get("distances") else 0,
-            })
-        if len(chunks) < settings.top_k:
-            available = len(self.collection.get(where=where, include=[])["ids"])
-            if available > len(chunks):
-                logger.info(
-                    "ANN search returned %d of %d chunks for an owner; using exact search",
-                    len(chunks), available,
-                )
-                chunks = self._exact_search(query_emb, where)
+        where: Any = {"owner": owner_id}
+        with tracer.start_as_current_span("rag.retrieve") as span:
+            span.set_attribute("rag.top_k", settings.top_k)
+            query_emb = self.embedder.encode(query).tolist()
+            results = self.collection.query(
+                query_embeddings=[query_emb],
+                n_results=settings.top_k,
+                where=where,
+            )
+            ids = results["ids"][0]
+            metadatas = (results["metadatas"] or [[]])[0]
+            documents = (results["documents"] or [[]])[0]
+            distances = (results["distances"] or [[]])[0]
+            chunks = []
+            for i in range(len(ids)):
+                chunks.append({
+                    "id": ids[i],
+                    "metadata": metadatas[i],
+                    "document": documents[i],
+                    "distance": distances[i] if i < len(distances) else 0,
+                })
+            if len(chunks) < settings.top_k:
+                available = len(self.collection.get(where=where, include=[])["ids"])
+                if available > len(chunks):
+                    logger.info(
+                        "ANN search returned %d of %d chunks for an owner; using exact search",
+                        len(chunks), available,
+                    )
+                    span.set_attribute("rag.exact_search", True)
+                    chunks = self._exact_search(query_emb, where)
+            span.set_attribute("rag.documents_retrieved", len(chunks))
         return chunks
 
-    def _exact_search(self, query_emb: list[float], where: dict) -> list[dict]:
+    def _exact_search(self, query_emb: list[float], where: Any) -> list[dict]:
         """Cosine top-k over one owner's vectors (a user's own few PDFs)."""
         got = self.collection.get(where=where, include=["embeddings", "metadatas", "documents"])
         if not got["ids"]:
@@ -193,11 +204,13 @@ class RAGEngine:
         norms = np.linalg.norm(matrix, axis=1) * (np.linalg.norm(q) or 1.0)
         distances = 1.0 - (matrix @ q) / np.where(norms == 0, 1.0, norms)
         order = np.argsort(distances, kind="stable")[: settings.top_k]
+        metadatas = got["metadatas"] or []
+        documents = got["documents"] or []
         return [
             {
                 "id": got["ids"][i],
-                "metadata": got["metadatas"][i],
-                "document": got["documents"][i],
+                "metadata": metadatas[i],
+                "document": documents[i],
                 "distance": float(distances[i]),
             }
             for i in order
@@ -215,13 +228,34 @@ class RAGEngine:
                 time.sleep(settings.fake_llm_latency_s)
             return FAKE_ANSWER
         self.rate_limiter.wait()
-        resp = self.client.chat.completions.create(
-            model=settings.llm_model,
-            messages=messages,
-            temperature=0,
-            max_tokens=1024,
-        )
-        return resp.choices[0].message.content
+        model = settings.llm_model
+        with tracer.start_as_current_span("llm.groq") as span:
+            span.set_attribute("gen_ai.system", "groq")
+            span.set_attribute("gen_ai.request.model", model)
+            start = time.perf_counter()
+            try:
+                resp = self.client.chat.completions.create(
+                    model=model,
+                    messages=messages,  # type: ignore[arg-type]  # plain role/content dicts
+                    temperature=0,
+                    max_tokens=1024,
+                )
+            except Exception as exc:
+                METRICS.llm_calls.labels("groq", model, "error").inc()
+                span.record_exception(exc)
+                span.set_status(trace.Status(trace.StatusCode.ERROR, str(exc)))
+                raise
+            finally:
+                METRICS.llm_latency.labels("groq", model).observe(time.perf_counter() - start)
+            METRICS.llm_calls.labels("groq", model, "success").inc()
+            usage = resp.usage
+            record_llm_usage(
+                "groq",
+                model,
+                usage.prompt_tokens if usage else 0,
+                usage.completion_tokens if usage else 0,
+            )
+            return resp.choices[0].message.content or ""
 
     def answer(self, question: str, owner_id: str) -> ChatResponse:
         if not owner_id:
@@ -232,6 +266,7 @@ class RAGEngine:
 
         cache_key = (owner_id, question)
         cached = self.cache.get(cache_key)
+        METRICS.cache_lookups.labels("hit" if cached is not None else "miss").inc()
         if cached is not None:
             return cached
 
@@ -246,6 +281,7 @@ class RAGEngine:
             answer_text = self._call_llm(messages)
         except Exception:
             logger.exception("LLM call failed for owner %s", owner_id)
+            METRICS.llm_unavailable.inc()
             return ChatResponse(answer=LLM_UNAVAILABLE_MESSAGE, citations=[])
 
         answer_text, citations = parse_citations(answer_text, chunks)
@@ -271,8 +307,8 @@ class RAGEngine:
     def get_indexed_docs(self, owner_id: str) -> list[str]:
         if not owner_id:
             return []
-        metas = self.collection.get(where={"owner": owner_id}, include=["metadatas"])["metadatas"]
-        return sorted({m["filename"] for m in metas if m})
+        metas = self.collection.get(where={"owner": owner_id}, include=["metadatas"])["metadatas"] or []
+        return sorted({str(m["filename"]) for m in metas if m})
 
     def get_chunk_count(self, owner_id: str) -> int:
         if not owner_id:
@@ -294,13 +330,13 @@ class RAGEngine:
 
         Reads only metadata, but scans every chunk: fine for an admin call, not a hot path.
         """
-        metas = self.collection.get(include=["metadatas"])["metadatas"]
+        metas = self.collection.get(include=["metadatas"])["metadatas"] or []
         owners: dict[str, dict] = {}
         for m in metas:
             if not m or not m.get("owner"):
                 continue
             entry = owners.setdefault(
-                m["owner"], {"owner_id": m["owner"], "label": "", "documents": set(), "chunks": 0}
+                str(m["owner"]), {"owner_id": m["owner"], "label": "", "documents": set(), "chunks": 0}
             )
             entry["label"] = entry["label"] or m.get("owner_label", "")
             entry["documents"].add(m["filename"])

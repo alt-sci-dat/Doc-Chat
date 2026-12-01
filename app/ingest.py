@@ -1,8 +1,8 @@
 import time
+from typing import Any
 
 import fitz
 import tiktoken
-from chromadb import Collection
 from chromadb.api.types import Metadata
 
 from app.config import settings
@@ -123,7 +123,7 @@ def chunk_page(
 def ingest_pdf(
     path: str,
     filename: str,
-    collection: Collection,
+    collection: Any,  # a chromadb Collection or engine.SelfHealingCollection
     embedder,
     owner_id: str,
     owner_label: str = "",

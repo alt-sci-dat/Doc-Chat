@@ -289,3 +289,15 @@ def test_backup_roundtrip_with_chroma_server(tmp_path):
     if "docchat-test" in chroma_backup.collection_names(server):
         server.delete_collection("docchat-test")
     _roundtrip(server, chromadb.PersistentClient(path=str(tmp_path / "b")), tmp_path)
+
+
+def test_metrics_is_not_public():
+    """/metrics has no auth, so the public entry points must not route it."""
+    import yaml
+
+    nginx = (ROOT / "deploy" / "nginx" / "nginx.conf").read_text()
+    assert "location = /metrics" in nginx and "return 404" in nginx
+    ingress = yaml.safe_load((ROOT / "deploy" / "k8s" / "base" / "ingress.yaml").read_text())
+    paths = [p["path"] for r in ingress["spec"]["rules"] for p in r["http"]["paths"]]
+    assert "/" not in paths and "/metrics" not in paths
+    assert {"/chat", "/upload", "/health"} <= set(paths)

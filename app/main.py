@@ -38,6 +38,7 @@ from app.models import (
     StatusResponse,
     UploadResponse,
 )
+from app.observability import METRICS, install_observability
 from app.rag import RAGEngine
 from app.security import (
     BodySizeLimitMiddleware,
@@ -82,7 +83,6 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="DocChat", version="1.3.0", lifespan=lifespan)
-# install_observability(app)  # reserved for the observability module
 # Middleware added later wraps earlier ones, so CORS (added below) is outermost and
 # its headers also reach the 401/413 responses these produce.
 app.add_middleware(
@@ -91,6 +91,8 @@ app.add_middleware(
     path_limits={"/upload": settings.max_upload_request_bytes},
 )
 app.add_middleware(EarlyAuthMiddleware, get_authenticator=lambda: authenticator, paths=["/upload"])
+# Request logging/metrics/tracing wraps the guards above, so 401/413s are counted too.
+install_observability(app)
 
 _origins = settings.cors_origin_list
 app.add_middleware(
@@ -261,6 +263,11 @@ async def upload(
     )
 
     rag.invalidate_cache(user.id)
+    pages = sum(r["pages"] for r in results)
+    chunks = sum(r["chunks"] for r in results)
+    METRICS.ingested_pages.inc(pages)
+    METRICS.ingested_chunks.inc(chunks)
+    logger.info("Documents ingested", extra={"files": len(results), "pages": pages, "chunks": chunks})
     return UploadResponse(
         filename=", ".join(r["filename"] for r in results),
         pages=sum(r["pages"] for r in results),

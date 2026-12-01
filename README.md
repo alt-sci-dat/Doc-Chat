@@ -106,6 +106,7 @@ docchat/
 | POST | `/reset` | Delete the caller's documents and history (other users are untouched) |
 | GET | `/admin/owners` | **Admin.** Every user with documents: owner id, name, documents, chunk count |
 | POST | `/admin/owners/{owner_id}/reset` | **Admin.** Delete one user's documents and history |
+| GET | `/metrics` | Prometheus metrics, no auth: for scrapers on the internal network only (nginx and the Ingress return 404 for it). Disable with `METRICS_ENABLED=false` |
 
 Every endpoint except `GET /health` needs `Authorization: Bearer <token>`:
 
@@ -175,11 +176,22 @@ Unauthenticated uploads are rejected before the body is read. Endpoints are `asy
 pip install --index-url https://download.pytorch.org/whl/cpu torch==2.5.1   # optional: CPU-only torch
 pip install -r requirements-dev.txt
 ruff check .
+mypy                    # type-check app/ (config in mypy.ini)
 pytest -m "not model"   # fast suite: offline hash embedder, stubbed Groq call
-pytest                  # also loads the real all-MiniLM-L6-v2 model
+pytest --cov            # also loads the real all-MiniLM-L6-v2 model; coverage gate in .coveragerc
+./scripts/audit_deps.sh # pip-audit against .pip-audit-baseline
 ```
 
-CI (`.github/workflows/ci.yml`) runs lint and the full test suite, then builds the Docker image and smoke-tests upload, health and reset against the running container.
+CI (`.github/workflows/ci.yml`) runs lint, mypy and the full test suite with a coverage gate, then builds the Docker image and smoke-tests upload, health and reset against the running container. `.github/workflows/security.yml` runs pip-audit on PRs, on `main` and weekly; it fails on any vulnerability not listed in `.pip-audit-baseline`, which records the known, accepted findings to burn down. Dependabot (`.github/dependabot.yml`) opens weekly grouped upgrade PRs for pip packages, GitHub Actions and the Docker base image.
+
+## Observability
+
+`app/observability.py` instruments the API:
+
+- **Structured logs.** One JSON object per line on stdout with `request_id`, and `trace_id`/`span_id` when a span is active. Each request ends with a `request completed` line carrying route, status, `duration_ms`, LLM call count, input/output tokens and estimated cost in USD. `LOG_FORMAT=text` gives human-readable local logs; `LOG_LEVEL` sets the level.
+- **Request IDs.** An incoming `X-Request-ID` is kept (if it is a safe token) or a new one is generated; it is returned on the response and attached to every log line.
+- **Metrics** at `GET /metrics` (Prometheus): `http_requests_total`, `http_request_duration_seconds`, `llm_requests_total`, `llm_request_duration_seconds`, `llm_tokens_total{kind=input|output}`, `llm_cost_usd_total`, `rag_cache_lookups_total{result}`, `rag_llm_unavailable_total`, `rag_ingested_pages_total`, `rag_ingested_chunks_total`. Costs use the list prices in `DEFAULT_PRICES`; override them with `LLM_PRICES_JSON='{"model": [input_per_1M, output_per_1M]}'`.
+- **Tracing.** OpenTelemetry spans for each HTTP request, retrieval (`rag.retrieve`) and each Groq call (`llm.groq`, with model and token attributes). Set `OTEL_EXPORTER_OTLP_ENDPOINT` (e.g. `http://otel-collector:4318`) to export them to any OTLP backend; `OTEL_SERVICE_NAME` defaults to `docchat`.
 
 Embeddings come from `sentence-transformers` (`EMBED_MODEL`, default `all-MiniLM-L6-v2`). The Docker image bakes the model in and runs with the Hugging Face hub offline. `EMBED_MODEL=hash` selects a non-semantic hashing embedder meant only for tests and air-gapped development. Each embedding model gets its own Chroma collection, so switching models never mixes vectors; re-upload documents after a switch.
 
