@@ -29,6 +29,8 @@ ENV HF_HUB_OFFLINE=1 \
 COPY app ./app
 COPY ui ./ui
 COPY app.py ./
+# Backups (chroma_backup.py) run from this image as one-shot jobs.
+COPY scripts ./scripts
 
 RUN useradd --create-home --uid 10001 docchat \
  && mkdir -p /data \

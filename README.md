@@ -53,10 +53,10 @@ source .venv/bin/activate
 uvicorn app.main:app --reload    # API on :8000
 ```
 
-In another terminal:
+In another terminal (the UI calls the API at `DOCCHAT_API_URL`, default `http://127.0.0.1:8000`):
 ```bash
-cd docchat/ui
-streamlit run streamlit_app.py   # UI on :8501
+python -m app.auth mint --sub alice     # AUTH_MODE=dev: prints a token to sign in with
+streamlit run app.py --server.port 8501  # UI on :8501
 ```
 
 ### Or with Docker
@@ -66,7 +66,7 @@ cp .env.example .env   # set GROQ_API_KEY, and OIDC_* (or AUTH_MODE=dev + DEV_JW
 docker-compose up --build
 ```
 
-Open **http://localhost:8501** → upload a PDF → start chatting.
+Open **http://localhost:8501** → sign in with an access token → upload a PDF → start chatting.
 
 ## Project Structure
 
@@ -150,7 +150,7 @@ The API refuses to start in `oidc` mode until `OIDC_ISSUER` and `OIDC_AUDIENCE` 
 
 Missing, expired or invalid tokens → `401` with `WWW-Authenticate: Bearer`; a valid token without the needed role → `403`; an unreachable identity provider → `503`.
 
-The Streamlit UI runs the engine in-process rather than calling the API, so it has no login: treat it as a single-user local demo, or put it behind an authenticating proxy such as oauth2-proxy.
+The Streamlit UI is a client of the API behind sign-in: the user pastes an access token from the identity provider (or, in dev mode, one from `python -m app.auth mint`), the UI checks it with `GET /me`, then sends it on every call. The UI has no vector store or Redis connection of its own, so the API's per-user isolation, rate limits and upload checks apply to it unchanged, and a rejected or expired token signs the user out. Run without `DOCCHAT_API_URL`, `app.py` starts the API in-process on `127.0.0.1:8000` so a single container (such as a Space) still works.
 
 ## Running in production
 
@@ -167,7 +167,7 @@ The API is locked down by default (see [Authentication and roles](#authenticatio
 
 Unauthenticated uploads are rejected before the body is read. Endpoints are `async`; PDF parsing, embedding, ChromaDB and Groq calls run in the threadpool, so one slow request does not stall the others. A request that times out returns `504` while its worker thread finishes in the background.
 
-The rate limiter, like conversation history and the answer cache, lives in process memory: run one uvicorn worker per container and scale with replicas behind a gateway that also rate-limits.
+`GET /health` is liveness only; `GET /ready` is readiness (engine loaded, Chroma reachable; Valkey reported as `degraded` without failing). Run one uvicorn worker per container and scale with replicas. For more than one replica set `CHROMA_HOST` (shared Chroma server) and `REDIS_URL` (Redis or Valkey: shared per-user rate limits, conversation history and answer cache); otherwise each process keeps its own. The production docker compose and Kubernetes setups, backups and load-test results are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) and [docs/LOAD_TEST.md](docs/LOAD_TEST.md).
 
 ## Development
 
@@ -234,6 +234,8 @@ Results from 50-page test PDF (each page contains RBI financial facts). The 5 "f
 
 ## Deployment (Free Tier)
 
+Free single-instance hosts are fine for a demo, but their disks are ephemeral, so uploaded documents are lost on every restart. For a persistent, multi-replica deployment (docker compose or Kubernetes, still free and open source) see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
 ### 1. FastAPI Backend → Koyeb
 
 [Koyeb](https://koyeb.com) offers 1 free web service with 1GB RAM, always-on.
@@ -257,7 +259,7 @@ The `app.yaml` and `Procfile` provide deployment hints.
 # 2. Name: docchat-ui
 # 3. SDK: Streamlit
 # 4. Connect GitHub repo (root or ui/ subfolder)
-# 5. Add secret: API_URL = https://your-app.koyeb.app
+# 5. Add variable: DOCCHAT_API_URL = https://your-app.koyeb.app
 # 6. Deploy
 ```
 

@@ -7,3 +7,8 @@ chroma_db/
 *.log
 eval/results.csv
 .git/
+
+# Production deployment
+deploy/k8s/base/secrets.env
+backups/
+results/

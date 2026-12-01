@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, File, HTTPException, Path, Security, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 import app.engine as engine
@@ -41,7 +42,7 @@ from app.rag import RAGEngine
 from app.security import (
     BodySizeLimitMiddleware,
     EarlyAuthMiddleware,
-    RateLimiter,
+    build_rate_limiter,
     retry_after_header,
 )
 
@@ -60,7 +61,9 @@ def _build_authenticator() -> tuple[Authenticator | None, str]:
 
 
 authenticator, auth_config_error = _build_authenticator()
-limiter = RateLimiter(settings.rate_limit_per_minute)
+limiter = build_rate_limiter(settings.rate_limit_per_minute, settings.redis_url)
+# How long one readiness check may take before the replica is reported not ready.
+READY_CHECK_TIMEOUT_S = 3.0
 
 
 @asynccontextmanager
@@ -71,6 +74,8 @@ async def lifespan(app: FastAPI):
         logger.warning("AUTH_MODE=none: the API is open to unauthenticated callers")
     elif authenticator.mode == "dev":
         logger.warning("AUTH_MODE=dev: tokens are signed with a shared dev secret")
+    if settings.llm_provider == "fake":
+        logger.warning("LLM_PROVIDER=fake: answers are synthetic. Use only for load tests.")
     await run_in_threadpool(engine.init)
     yield
     engine.cleanup()
@@ -169,6 +174,44 @@ async def health():
     """Liveness for load balancers. Unauthenticated, so it reveals no user data."""
     return HealthResponse(
         status="ok", model_ready=engine.model_ready.is_set(), embed_model=settings.embed_model
+    )
+
+
+def _redis_check() -> None:
+    from app.state import redis_client
+
+    if not redis_client(settings.redis_url).ping():
+        raise RuntimeError("redis ping failed")
+
+
+@app.get("/ready")
+async def ready() -> JSONResponse:
+    """Readiness: engine loaded and the vector store reachable, else 503.
+
+    Redis/Valkey is a soft dependency: when it is down the replica stays ready
+    (limits fall back to per-replica, history and cache degrade) and the check
+    reads "degraded". Unauthenticated, for load balancers; details stay in the logs.
+    """
+    checks = {"vector_store": engine.check_vector_store}
+    soft = set()
+    if settings.redis_url:
+        checks["redis"] = _redis_check
+        soft.add("redis")
+    results: dict[str, str] = {}
+    if not engine.model_ready.is_set():
+        results["engine"] = "starting"
+    else:
+        for name, check in checks.items():
+            try:
+                await asyncio.wait_for(run_in_threadpool(check), timeout=READY_CHECK_TIMEOUT_S)
+                results[name] = "ok"
+            except Exception as exc:  # noqa: BLE001 - any failure means not ready
+                logger.warning("Readiness check %s failed: %s", name, exc)
+                results[name] = "degraded" if name in soft else "failed"
+    ok = all(v in ("ok", "degraded") for v in results.values())
+    return JSONResponse(
+        status_code=200 if ok else 503,
+        content={"status": "ready" if ok else "not ready", "checks": results},
     )
 
 

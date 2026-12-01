@@ -5,6 +5,7 @@ import time
 from collections import OrderedDict
 from typing import Any
 
+import numpy as np
 from chromadb import Collection
 from groq import Groq
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -30,6 +31,9 @@ LLM_UNAVAILABLE_MESSAGE = (
     "The AI backend is temporarily unavailable (rate limit reached). "
     "Please try again later or check your GROQ_API_KEY quota."
 )
+
+
+FAKE_ANSWER = "This is a synthetic answer from the load-test LLM (LLM_PROVIDER=fake) [1]."
 
 
 class LRUCache:
@@ -69,11 +73,12 @@ class RateLimiter:
         self._lock = threading.Lock()
 
     def wait(self) -> None:
+        if self.min_interval <= 0:
+            return
         with self._lock:
             elapsed = time.monotonic() - self.last_call
             if elapsed < self.min_interval:
                 time.sleep(self.min_interval - elapsed)
-            self.last_call = time.monotonic()
             self.last_call = time.monotonic()
 
 
@@ -133,20 +138,32 @@ class RAGEngine:
         self.client = Groq(
             api_key=settings.groq_api_key, timeout=settings.llm_timeout_s, max_retries=0
         )
-        self.histories: dict[str, list[dict]] = {}
-        self._histories_lock = threading.Lock()
-        self.cache = LRUCache(capacity=50)
-        self.rate_limiter = RateLimiter(min_interval=2.0)
+        from app.state import build_state
+
+        # Conversation history and answer cache, per owner: in-process, or in
+        # Redis/Valkey when REDIS_URL is set so every replica serves every user
+        # consistently.
+        self.history, self.cache = build_state(settings.redis_url, settings.session_ttl_s)
+        # Minimum gap between LLM calls, per process (Groq free-tier pacing).
+        self.rate_limiter = RateLimiter(min_interval=settings.llm_min_interval_s)
 
     def retrieve(self, query: str, owner_id: str) -> list[dict]:
-        """Return the top-k chunks for ``query``, only ever from ``owner_id``'s documents."""
+        """Return the top-k chunks for ``query``, only ever from ``owner_id``'s documents.
+
+        The approximate (HNSW) search applies the owner filter while walking the
+        graph. When many users hold near-identical chunks (several users uploading
+        the same PDF), the walk can miss most of one user's chunks and return fewer
+        than k, or none. If it comes back short while the user has more chunks,
+        fall back to an exact search over just that user's vectors.
+        """
         if not owner_id:
             raise ValueError("owner_id is required")
         query_emb = self.embedder.encode(query).tolist()
+        where = {"owner": owner_id}
         results = self.collection.query(
             query_embeddings=[query_emb],
             n_results=settings.top_k,
-            where={"owner": owner_id},
+            where=where,
         )
         chunks = []
         for i in range(len(results["ids"][0])):
@@ -156,7 +173,35 @@ class RAGEngine:
                 "document": results["documents"][0][i],
                 "distance": results["distances"][0][i] if results.get("distances") else 0,
             })
+        if len(chunks) < settings.top_k:
+            available = len(self.collection.get(where=where, include=[])["ids"])
+            if available > len(chunks):
+                logger.info(
+                    "ANN search returned %d of %d chunks for an owner; using exact search",
+                    len(chunks), available,
+                )
+                chunks = self._exact_search(query_emb, where)
         return chunks
+
+    def _exact_search(self, query_emb: list[float], where: dict) -> list[dict]:
+        """Cosine top-k over one owner's vectors (a user's own few PDFs)."""
+        got = self.collection.get(where=where, include=["embeddings", "metadatas", "documents"])
+        if not got["ids"]:
+            return []
+        matrix = np.asarray(got["embeddings"], dtype=np.float32)
+        q = np.asarray(query_emb, dtype=np.float32)
+        norms = np.linalg.norm(matrix, axis=1) * (np.linalg.norm(q) or 1.0)
+        distances = 1.0 - (matrix @ q) / np.where(norms == 0, 1.0, norms)
+        order = np.argsort(distances, kind="stable")[: settings.top_k]
+        return [
+            {
+                "id": got["ids"][i],
+                "metadata": got["metadatas"][i],
+                "document": got["documents"][i],
+                "distance": float(distances[i]),
+            }
+            for i in order
+        ]
 
     @retry(
         stop=stop_after_attempt(settings.max_retries),
@@ -164,6 +209,11 @@ class RAGEngine:
         reraise=True,
     )
     def _call_llm(self, messages: list[dict]) -> str:
+        if settings.llm_provider == "fake":
+            # Load tests only (LLM_PROVIDER=fake): no network call, no quota spent.
+            if settings.fake_llm_latency_s:
+                time.sleep(settings.fake_llm_latency_s)
+            return FAKE_ANSWER
         self.rate_limiter.wait()
         resp = self.client.chat.completions.create(
             model=settings.llm_model,
@@ -189,8 +239,7 @@ class RAGEngine:
         if not chunks:
             return ChatResponse(answer=NO_DOCS_MESSAGE, citations=[])
 
-        with self._histories_lock:
-            history = list(self.histories.get(owner_id, []))
+        history = self.history.get(owner_id)
         messages = build_prompt(question, build_context(chunks), history)
 
         try:
@@ -201,11 +250,10 @@ class RAGEngine:
 
         answer_text, citations = parse_citations(answer_text, chunks)
 
-        with self._histories_lock:
-            turns = self.histories.setdefault(owner_id, [])
-            turns.append({"role": "user", "content": question})
-            turns.append({"role": "assistant", "content": answer_text})
-            self.histories[owner_id] = turns[-12:]
+        self.history.append(
+            owner_id,
+            [{"role": "user", "content": question}, {"role": "assistant", "content": answer_text}],
+        )
 
         response = ChatResponse(answer=answer_text, citations=citations)
         self.cache.put(cache_key, response)
@@ -213,8 +261,7 @@ class RAGEngine:
 
     def clear_history(self, owner_id: str) -> None:
         """Forget the conversation history (documents stay indexed)."""
-        with self._histories_lock:
-            self.histories.pop(owner_id, None)
+        self.history.clear(owner_id)
         self.cache.invalidate_owner(owner_id)
 
     def invalidate_cache(self, owner_id: str) -> None:
