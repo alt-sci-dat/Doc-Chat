@@ -180,8 +180,10 @@ jobs:
           echo "restored from $file" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Load test - 1 replica, then 3 replicas
         run: |
-          net=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' \
-            "$(docker compose -f docker-compose.prod.yml ps -q proxy)")
+          # The proxy is on two networks (backend, frontend); locust joins the backend one.
+          net=$(docker network ls -q --filter label=com.docker.compose.project=docchat \
+            --filter label=com.docker.compose.network=backend)
+          test -n "$net"
           run() {
             API_REPLICAS=$1 docker compose -f docker-compose.prod.yml up -d --wait --no-deps api
             sleep 5
