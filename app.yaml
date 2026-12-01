@@ -6,6 +6,8 @@ service:
   env:
     - key: GROQ_API_KEY
       secret: true
+    - key: API_KEYS
+      secret: true
     - key: CHROMA_PATH
       value: /data/chroma_db
   routes:

@@ -47,7 +47,7 @@ graph LR
 
 ```bash
 cd docchat
-cp .env.example .env   # add your GROQ_API_KEY
+cp .env.example .env   # add your GROQ_API_KEY and an API_KEYS value
 bash setup.sh           # creates venv, installs deps
 source .venv/bin/activate
 uvicorn app.main:app --reload    # API on :8000
@@ -62,7 +62,7 @@ streamlit run streamlit_app.py   # UI on :8501
 ### Or with Docker
 
 ```bash
-cp .env.example .env
+cp .env.example .env   # set GROQ_API_KEY and API_KEYS
 docker-compose up --build
 ```
 
@@ -103,7 +103,34 @@ docchat/
 | POST | `/clear?session_id=` | Clear that session's conversation history |
 | POST | `/reset?session_id=` | Delete that session's documents and history (other sessions are untouched) |
 
+Every endpoint except plain `GET /health` needs an `X-API-Key` header with one of the keys in `API_KEYS`:
+
+```bash
+curl -X POST "http://localhost:8000/upload?session_id=demo" -H "X-API-Key: $KEY" -F "files=@paper.pdf"
+curl -X POST http://localhost:8000/chat -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"question": "What is the main finding?", "session_id": "demo"}'
+```
+
 Every document belongs to the `session_id` it was uploaded with, and retrieval only ever searches the caller's own session. `session_id` is required on upload, chat, clear and reset, and must match `^[A-Za-z0-9_-]{1,128}$` (the UI uses a UUID).
+
+## Running in production
+
+The API is locked down by default. All limits are environment variables (see `.env.example`):
+
+| Setting | Default | Behaviour |
+|---|---|---|
+| `API_KEYS` | *(required)* | Comma-separated keys accepted in `X-API-Key`. Missing or wrong key → `401`. Rotate by deploying old + new key, then dropping the old one. |
+| `ALLOW_ANONYMOUS` | `false` | Lets the API start without keys. Local development only. |
+| `RATE_LIMIT_PER_MINUTE` | `30` | Token bucket per API key (per client IP when anonymous). Over the limit → `429` with `Retry-After`. `0` disables. |
+| `MAX_QUESTION_CHARS` | `2000` | Longer questions → `422` (hard cap 4096). |
+| `MAX_REQUEST_BYTES` | `16384` | JSON bodies above this → `413`, also for chunked requests. `/upload` allows `MAX_FILES_PER_UPLOAD × MAX_UPLOAD_MB` + 1 MB. |
+| `REQUEST_TIMEOUT_S` | `60` | Budget for `/chat` and `/reset`; exceeded → `504`. |
+| `UPLOAD_TIMEOUT_S` | `300` | Budget for parsing and embedding one `/upload`. |
+| `LLM_TIMEOUT_S` | `30` | Network timeout per Groq call (retried `MAX_RETRIES` times). |
+
+Unauthenticated uploads are rejected before the body is read. Endpoints are `async`; PDF parsing, embedding, ChromaDB and Groq calls run in the threadpool, so one slow request does not stall the others. A request that times out returns `504` while its worker thread finishes in the background.
+
+The rate limiter, like sessions and the answer cache, lives in process memory: run one uvicorn worker per container and scale with replicas behind a gateway that also rate-limits. Session ids are not tied to API keys, so every key holder is trusted with any session id it knows; treat keys as per-application credentials, not per-end-user ones.
 
 ## Development
 
@@ -180,7 +207,7 @@ Results from 50-page test PDF (each page contains RBI financial facts). The 5 "f
 # 3. Click "Create App" → "GitHub" → select your repo
 # 4. Builder: "Dockerfile" (auto-detected)
 # 5. Port: 8000
-# 6. Add env var: GROQ_API_KEY (your key)
+# 6. Add env vars: GROQ_API_KEY (your key) and API_KEYS (a long random secret)
 # 7. Deploy
 ```
 
@@ -200,7 +227,7 @@ The `app.yaml` and `Procfile` provide deployment hints.
 ### 3. Verify
 
 ```bash
-python eval/eval.py --api-url https://your-app.koyeb.app
+DOCCHAT_API_KEY=<one of API_KEYS> python eval/eval.py --api-url https://your-app.koyeb.app
 ```
 
 ## Screenshots

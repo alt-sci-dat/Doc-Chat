@@ -1,16 +1,23 @@
 """DocChat HTTP API.
 
-Endpoints are plain ``def`` functions: FastAPI runs them in its threadpool, so
-PDF parsing, embedding and the Groq call never block the event loop.
+Endpoints are ``async``; the blocking work (PDF parsing, embedding, ChromaDB and
+the Groq call) runs in the threadpool via ``run_in_threadpool`` under a
+wall-clock timeout, so it never blocks the event loop.
+
+Every endpoint except ``/health`` (without ``session_id``) needs an API key in
+the ``X-API-Key`` header, and is rate limited per key.
 """
 
+import asyncio
 import logging
 import os
 import tempfile
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Security, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import APIKeyHeader
 
 import app.engine as engine
 from app.config import settings
@@ -25,18 +32,51 @@ from app.models import (
     UploadResponse,
 )
 from app.rag import RAGEngine
+from app.security import (
+    API_KEY_HEADER,
+    APIKeyAuth,
+    BodySizeLimitMiddleware,
+    EarlyAPIKeyMiddleware,
+    RateLimiter,
+    caller_id,
+    retry_after_header,
+)
 
 logger = logging.getLogger(__name__)
 
 
+class ConfigError(RuntimeError):
+    """Raised at startup when the API would otherwise run in an unsafe configuration."""
+
+
+auth = APIKeyAuth(settings.api_key_list)
+limiter = RateLimiter(settings.rate_limit_per_minute)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    engine.init()
+    if not auth.enabled:
+        if not settings.allow_anonymous:
+            raise ConfigError(
+                "No API keys configured. Set API_KEYS (comma-separated), or set "
+                "ALLOW_ANONYMOUS=true for local development only."
+            )
+        logger.warning("ALLOW_ANONYMOUS=true: the API is open to unauthenticated callers")
+    await run_in_threadpool(engine.init)
     yield
     engine.cleanup()
 
 
-app = FastAPI(title="DocChat", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="DocChat", version="1.2.0", lifespan=lifespan)
+# install_observability(app)  # reserved for the observability module
+# Middleware added later wraps earlier ones, so CORS (added below) is outermost and
+# its headers also reach the 401/413 responses these produce.
+app.add_middleware(
+    BodySizeLimitMiddleware,
+    max_bytes=settings.max_request_bytes,
+    path_limits={"/upload": settings.max_upload_request_bytes},
+)
+app.add_middleware(EarlyAPIKeyMiddleware, auth=auth, paths=["/upload"])
 
 _origins = settings.cors_origin_list
 app.add_middleware(
@@ -48,6 +88,49 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+_api_key_header = APIKeyHeader(name=API_KEY_HEADER, auto_error=False)
+
+
+def authenticate(api_key: str | None = Security(_api_key_header)) -> str | None:
+    """Rejects the request unless it carries a valid key (or anonymous mode is on)."""
+    if auth.enabled:
+        if not auth.check(api_key):
+            raise HTTPException(
+                status_code=401,
+                detail="Missing or invalid API key",
+                headers={"WWW-Authenticate": API_KEY_HEADER},
+            )
+        return api_key
+    if not settings.allow_anonymous:
+        raise HTTPException(status_code=503, detail="API keys not configured")
+    return None
+
+
+def authorize(request: Request, api_key: str | None = Depends(authenticate)) -> str:
+    """Authenticates, then charges one request to the caller's rate-limit bucket."""
+    ident = caller_id(api_key, request.client.host if request.client else None)
+    wait = limiter.acquire(ident)
+    if wait > 0:
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded",
+            headers={"Retry-After": retry_after_header(wait)},
+        )
+    return ident
+
+
+async def run_blocking(timeout_s: float, what: str, fn, *args):
+    """Run blocking work in the threadpool, failing with 504 after ``timeout_s``.
+
+    On timeout the thread finishes in the background; the Groq client's own
+    timeout (LLM_TIMEOUT_S) bounds how long that can take.
+    """
+    try:
+        return await asyncio.wait_for(run_in_threadpool(fn, *args), timeout=timeout_s)
+    except TimeoutError:
+        logger.warning("%s timed out after %.1fs", what, timeout_s)
+        raise HTTPException(status_code=504, detail=f"Timed out while {what}") from None
 
 
 def get_engine() -> RAGEngine:
@@ -61,11 +144,22 @@ def get_engine() -> RAGEngine:
 SessionQuery = Query(..., pattern=SESSION_ID_PATTERN, description="Client session id")
 
 
+def _session_stats(rag: RAGEngine | None, session_id: str | None) -> tuple[list[str], int]:
+    if not rag or not session_id:
+        return [], 0
+    return rag.get_indexed_docs(session_id), rag.get_chunk_count(session_id)
+
+
 @app.get("/health", response_model=HealthResponse)
-def health(session_id: str | None = Query(None, pattern=SESSION_ID_PATTERN)):
-    rag = engine.rag_engine
-    docs = rag.get_indexed_docs(session_id) if rag and session_id else []
-    count = rag.get_chunk_count(session_id) if rag and session_id else 0
+async def health(
+    session_id: str | None = Query(None, pattern=SESSION_ID_PATTERN),
+    api_key: str | None = Security(_api_key_header),
+):
+    # Plain liveness is open for load-balancer probes; per-session details
+    # (document names) need a valid key.
+    if session_id:
+        authenticate(api_key)
+    docs, count = await run_in_threadpool(_session_stats, engine.rag_engine, session_id)
     return HealthResponse(
         status="ok",
         model_ready=engine.model_ready.is_set(),
@@ -76,9 +170,10 @@ def health(session_id: str | None = Query(None, pattern=SESSION_ID_PATTERN)):
 
 
 @app.post("/upload", response_model=UploadResponse, responses={422: {"model": ErrorResponse}})
-def upload(
+async def upload(
     files: list[UploadFile] = File(...),
     session_id: str = SessionQuery,
+    _caller: str = Depends(authorize),
     rag: RAGEngine = Depends(get_engine),
 ):
     if not 1 <= len(files) <= settings.max_files_per_upload:
@@ -87,32 +182,19 @@ def upload(
         )
 
     max_bytes = settings.max_upload_mb * 1024 * 1024
-    results = []
-    for file in files:
-        filename = os.path.basename(file.filename or "")
-        if not filename.lower().endswith(".pdf"):
-            raise HTTPException(status_code=422, detail=f"{filename or 'file'} is not a PDF")
-
-        contents = file.file.read(max_bytes + 1)
-        if len(contents) > max_bytes:
-            raise HTTPException(
-                status_code=422, detail=f"{filename} exceeds {settings.max_upload_mb}MB limit"
-            )
-        if not contents.startswith(b"%PDF"):
-            raise HTTPException(status_code=422, detail=f"{filename} is not a valid PDF")
-
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
-            tmp.write(contents)
-            tmp_path = tmp.name
-        try:
-            results.append(ingest_pdf(tmp_path, filename, engine.collection, engine.embedder, session_id))
-        except ValueError as e:
-            raise HTTPException(status_code=422, detail=str(e)) from e
-        except Exception as e:
-            logger.exception("Failed to ingest %s", filename)
-            raise HTTPException(status_code=422, detail=f"Could not read {filename}") from e
-        finally:
-            os.unlink(tmp_path)
+    staged: list[tuple[str, str]] = []
+    try:
+        # Validate every file before ingesting any of them.
+        for file in files:
+            staged.append(await _stage_pdf(file, max_bytes))
+    except BaseException:
+        _remove_files(staged)
+        raise
+    # From here _ingest_all owns the temp files and deletes them, even if this
+    # request times out while it is still running.
+    results = await run_blocking(
+        settings.upload_timeout_s, "processing the upload", _ingest_all, staged, session_id
+    )
 
     rag.invalidate_cache(session_id)
     return UploadResponse(
@@ -123,19 +205,86 @@ def upload(
     )
 
 
-@app.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest, rag: RAGEngine = Depends(get_engine)):
-    return rag.answer(req.question, req.session_id)
+async def _stage_pdf(file: UploadFile, max_bytes: int) -> tuple[str, str]:
+    """Validate one uploaded PDF and write it to a temp file. Returns (filename, path)."""
+    filename = os.path.basename(file.filename or "")
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=422, detail=f"{filename or 'file'} is not a PDF")
+    contents = await file.read(max_bytes + 1)
+    if len(contents) > max_bytes:
+        raise HTTPException(
+            status_code=422, detail=f"{filename} exceeds {settings.max_upload_mb}MB limit"
+        )
+    if not contents.startswith(b"%PDF"):
+        raise HTTPException(status_code=422, detail=f"{filename} is not a valid PDF")
+
+    def write() -> str:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            tmp.write(contents)
+            return tmp.name
+
+    return filename, await run_in_threadpool(write)
+
+
+def _remove_files(staged: list[tuple[str, str]]) -> None:
+    for _, tmp_path in staged:
+        try:
+            os.unlink(tmp_path)
+        except FileNotFoundError:
+            pass
+
+
+def _ingest_all(staged: list[tuple[str, str]], session_id: str) -> list[dict]:
+    results = []
+    try:
+        for filename, tmp_path in staged:
+            try:
+                results.append(
+                    ingest_pdf(tmp_path, filename, engine.collection, engine.embedder, session_id)
+                )
+            except ValueError as e:
+                raise HTTPException(status_code=422, detail=str(e)) from e
+            except Exception as e:
+                logger.exception("Failed to ingest %s", filename)
+                raise HTTPException(status_code=422, detail=f"Could not read {filename}") from e
+    finally:
+        _remove_files(staged)
+    return results
+
+
+@app.post("/chat", response_model=ChatResponse, responses={422: {"model": ErrorResponse}})
+async def chat(
+    req: ChatRequest,
+    _caller: str = Depends(authorize),
+    rag: RAGEngine = Depends(get_engine),
+):
+    if len(req.question.strip()) > settings.max_question_chars:
+        raise HTTPException(
+            status_code=422, detail=f"question exceeds {settings.max_question_chars} characters"
+        )
+    return await run_blocking(
+        settings.request_timeout_s, "generating an answer", rag.answer, req.question, req.session_id
+    )
 
 
 @app.post("/clear", response_model=StatusResponse)
-def clear(session_id: str = SessionQuery, rag: RAGEngine = Depends(get_engine)):
+async def clear(
+    session_id: str = SessionQuery,
+    _caller: str = Depends(authorize),
+    rag: RAGEngine = Depends(get_engine),
+):
     rag.clear_session(session_id)
     return StatusResponse(message=f"Conversation cleared for session {session_id}")
 
 
 @app.post("/reset", response_model=StatusResponse)
-def reset(session_id: str = SessionQuery, rag: RAGEngine = Depends(get_engine)):
+async def reset(
+    session_id: str = SessionQuery,
+    _caller: str = Depends(authorize),
+    rag: RAGEngine = Depends(get_engine),
+):
     """Delete this session's documents and history. Other sessions are untouched."""
-    removed = rag.delete_session_documents(session_id)
+    removed = await run_blocking(
+        settings.request_timeout_s, "deleting documents", rag.delete_session_documents, session_id
+    )
     return StatusResponse(message=f"Removed {removed} chunks for session {session_id}")

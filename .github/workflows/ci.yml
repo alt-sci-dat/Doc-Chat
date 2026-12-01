@@ -64,7 +64,17 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Start container
-        run: docker run -d --name docchat -p 8000:8000 -e GROQ_API_KEY=dummy docchat:ci
+        run: docker run -d --name docchat -p 8000:8000 -e GROQ_API_KEY=dummy -e API_KEYS=ci-key docchat:ci
+
+      - name: Container refuses to start without API keys
+        run: |
+          set +e
+          timeout 120 docker run --rm -e GROQ_API_KEY=dummy docchat:ci
+          rc=$?
+          echo "exit code: $rc"
+          if [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ]; then
+            echo "::error::container started without API_KEYS"; exit 1
+          fi
 
       - name: Wait for /health
         run: |
@@ -83,12 +93,16 @@ jobs:
           doc = fitz.open(); doc.new_page().insert_text((72, 72), "The repo rate is 6.50 percent.")
           pdf = doc.tobytes()
           base = "http://127.0.0.1:8000"
+          auth = {"X-API-Key": "ci-key"}
           r = requests.post(f"{base}/upload", params={"session_id": "ci"},
                             files=[("files", ("ci.pdf", pdf, "application/pdf"))], timeout=60)
+          assert r.status_code == 401, r.status_code
+          r = requests.post(f"{base}/upload", params={"session_id": "ci"}, headers=auth,
+                            files=[("files", ("ci.pdf", pdf, "application/pdf"))], timeout=60)
           r.raise_for_status(); print(r.json())
-          h = requests.get(f"{base}/health", params={"session_id": "ci"}, timeout=10).json()
+          h = requests.get(f"{base}/health", params={"session_id": "ci"}, headers=auth, timeout=10).json()
           assert h["embed_model"] == "all-MiniLM-L6-v2" and h["chunks_indexed"] == 1, h
-          r = requests.post(f"{base}/reset", params={"session_id": "ci"}, timeout=10)
+          r = requests.post(f"{base}/reset", params={"session_id": "ci"}, headers=auth, timeout=10)
           r.raise_for_status(); print(r.json())
           PY
 

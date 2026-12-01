@@ -12,6 +12,9 @@ _CHROMA_DIR = tempfile.mkdtemp(prefix="docchat-test-chroma-")
 os.environ["CHROMA_PATH"] = _CHROMA_DIR
 os.environ["EMBED_MODEL"] = "hash"
 os.environ["GROQ_API_KEY"] = "test-key"
+os.environ["API_KEYS"] = "test-api-key"
+os.environ["RATE_LIMIT_PER_MINUTE"] = "0"  # rate limiting has its own tests
+API_KEY = "test-api-key"
 
 import fitz  # noqa: E402
 import pytest  # noqa: E402
@@ -54,7 +57,7 @@ def llm_calls(monkeypatch):
 
 @pytest.fixture
 def client(llm_calls):
-    with TestClient(app) as c:
+    with TestClient(app, headers={"X-API-Key": API_KEY}) as c:
         yield c
         # Each test starts from an empty store.
         ids = engine.collection.get(include=[])["ids"]
