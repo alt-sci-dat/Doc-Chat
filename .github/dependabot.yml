@@ -11,6 +11,10 @@ updates:
       # numpy 2.5+ needs Python 3.12+; the image and CI run 3.11. Lift with the base image.
       - dependency-name: "numpy"
         versions: [">=2.5"]
+      # orjson 3.12+ adds PYSEC-2026-4404; held at 3.11.9 until a fixed release
+      # (see .pip-audit-baseline). Lift this when orjson ships the fix.
+      - dependency-name: "orjson"
+        versions: [">=3.12"]
     groups:
       # Patch and minor bumps land together; majors get their own PR.
       python-minor-and-patch:
