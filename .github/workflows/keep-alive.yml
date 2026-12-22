@@ -1,0 +1,90 @@
+name: Keep demo awake
+
+# Free Hugging Face Spaces (cpu-basic) go to sleep after 48 hours without a
+# visitor, and any visit starts them again. This job visits the public demo once
+# a day and waits until Hugging Face reports the Space as RUNNING. It fails, so
+# GitHub emails you, when the Space is paused, has a build or runtime error, or
+# does not come up in time. Those cases need a manual restart from the Space page.
+#
+# No secrets or tokens: it only reads public pages.
+
+on:
+  schedule:
+    - cron: "30 3 * * *" # every day at 09:00 IST
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: keep-alive
+  cancel-in-progress: false
+
+env:
+  SPACE_ID: LooserAlways/docchat
+  SPACE_URL: https://looseralways-docchat.hf.space
+  WAIT_MINUTES: "15"
+
+jobs:
+  visit:
+    name: Visit the Hugging Face Space
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Visit the demo and wait until it is running
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Stage as Hugging Face reports it: RUNNING, SLEEPING, BUILDING,
+          # RUNNING_BUILDING, PAUSED, BUILD_ERROR, RUNTIME_ERROR, ...
+          stage() {
+            curl -fsS --retry 3 --retry-delay 5 -m 30 \
+              "https://huggingface.co/api/spaces/${SPACE_ID}" \
+              | python3 -c 'import json, sys; print((json.load(sys.stdin).get("runtime") or {}).get("stage") or "UNKNOWN")' 2>/dev/null \
+              || echo UNKNOWN
+          }
+
+          # One visit to the app itself. This is what wakes a sleeping Space.
+          visit() {
+            curl -sS -L -o /dev/null -w '%{http_code}' -m 60 \
+              -A "Mozilla/5.0 (compatible; docchat-keep-alive; +https://github.com/${GITHUB_REPOSITORY})" \
+              "${SPACE_URL}/" || true
+          }
+
+          note() { echo "$1"; echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
+          warn() { echo "::warning::$1"; echo "Warning: $1" >> "$GITHUB_STEP_SUMMARY"; }
+          fail() { echo "::error::$1"; echo "Failed: $1" >> "$GITHUB_STEP_SUMMARY"; exit 1; }
+
+          fail_if_stuck() {
+            case "$1" in
+              PAUSED)
+                fail "The Space is paused. Only its owner can restart it: open https://huggingface.co/spaces/${SPACE_ID} and click Restart this Space." ;;
+              *ERROR*)
+                fail "The Space reports $1. Check its logs at https://huggingface.co/spaces/${SPACE_ID} and restart it there." ;;
+            esac
+          }
+
+          before=$(stage)
+          note "Stage before the visit: ${before}"
+          fail_if_stuck "$before"
+
+          deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+          while :; do
+            code=$(visit); code=${code:-000}
+            now=$(stage)
+            echo "$(date -u +%H:%M:%S) visit HTTP ${code}, stage ${now}"
+            fail_if_stuck "$now"
+            if [ "$now" = "RUNNING" ]; then
+              note "Visited ${SPACE_URL} (HTTP ${code}). Stage now: RUNNING."
+              exit 0
+            fi
+            # If the API stops reporting a stage, fall back to the app answering.
+            if [ "$now" = "UNKNOWN" ] && [ "$code" = "200" ]; then
+              warn "Could not read the Space stage from the Hugging Face API, but the app answered HTTP 200."
+              exit 0
+            fi
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              fail "The Space did not reach RUNNING within ${WAIT_MINUTES} minutes (last stage ${now}, last HTTP ${code}). Open https://huggingface.co/spaces/${SPACE_ID} to check it."
+            fi
+            sleep 20
+          done
