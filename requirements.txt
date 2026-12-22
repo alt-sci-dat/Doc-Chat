@@ -1,27 +1,27 @@
-fastapi==0.165.0
-uvicorn[standard]==0.55.0
+fastapi==0.168.3
+uvicorn[standard]==0.58.0
 pydantic==2.14.4
-pydantic-settings==2.16.3
-python-multipart==0.0.34
+pydantic-settings==2.16.4
+python-multipart==0.0.37
 chromadb==1.5.9
-PyMuPDF==2.2
+PyMuPDF==2.3
 groq==1.7.0
 tiktoken==0.14.0
 tenacity==9.2.1
-streamlit==1.67.0
+streamlit==1.68.0
 requests==2.34.2
-redis==8.2.0
+redis==8.2.1
 PyJWT[crypto]==2.15.1
 cryptography==50.0.2
 numpy>=1.26,<3
 sentence-transformers==6.3.0
-prometheus-client==0.26.0
-opentelemetry-api==1.45.2
-opentelemetry-sdk==1.45.2
-opentelemetry-exporter-otlp-proto-http==1.45.2
+prometheus-client==0.27.0
+opentelemetry-api==1.46.2
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2
 # Security floors for transitive dependencies (see .pip-audit-baseline).
 pillow==13.0.0
-transformers==5.25.1
+transformers==5.27.1
 # orjson (via chromadb): 3.12+ rewrote the serializer and added PYSEC-2026-4404; no
 # release fixes the rest yet. Hold at 3.11.9 until a fixed release ships.
 orjson==3.11.9
